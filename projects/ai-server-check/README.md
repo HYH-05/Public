@@ -31,6 +31,7 @@ run.sh
 | `collect.yml` | 점검 스크립트 배포·실행·결과 회수. `windows` 그룹 여부로 Linux/Windows 블록을 나눈다 |
 | `files/health_check.sh` | Linux 점검 스크립트 |
 | `files/health_check.ps1` | Windows 점검 스크립트 (**UTF-8 BOM 으로 저장**, 없으면 PowerShell 5.1 에서 한글 파싱 실패) |
+| `files/ai_perflog_start.ps1` | Windows 성능 이력 수집기 정리·시작 (예약 작업이 실행, UTF-8 BOM) |
 | `setup_tools.yml` | 점검 보조 도구·감사 설정 (처음 한 번, 서버 추가 시). `run.sh` 는 실행하지 않는다 |
 | `callback_plugins/run_log.py` | Ansible 실행 시작·끝을 `logs/ansible_runs.log` 에 기록 (플레이북·ad-hoc 공통) |
 | `compare.py` | 지난 점검 대비 변화 계산 |
@@ -46,8 +47,8 @@ run.sh
 |---|---|---|---|
 | 재부팅/가동시간 | `uptime -s` | `LastBootUpTime` + 재부팅/종료 이벤트(41, 1074, 6005, 6006, 6008) | Windows는 종료 요청자(1074)와 비정상 종료(41/6008)까지 본다 |
 | 시간 동기화 | `timedatectl` 동기화 여부 + 시간 오차(`chronyc tracking`, 없으면 `timedatectl timesync-status`) | W32Time 서비스 상태 + `w32tm /query /status` + 시간 오차(`w32tm /stripchart`) | 같은 목적 |
-| CPU 부하 | sar **기간 내 일별 평균/최대** | **현재값만** (1초 간격 5회) | Windows는 기본 이력이 없다 |
-| 메모리 | 현재값 + sar **일별 이력** | 현재값, 커밋 사용률, 페이지 파일 | Windows는 기본 이력이 없다 |
+| CPU 부하 | 현재 부하 + sar **일별 1분 부하 평균/최대** | 현재값(1초 간격 5회) + PerfMon **일별 CPU 사용률·프로세서 대기열 평균/최대** | Linux는 부하(load), Windows는 사용률(%)과 대기열 |
+| 메모리 | 현재값 + sar **일별 사용률 평균/최대** | 현재값·커밋·페이지 파일 + PerfMon **일별 메모리·커밋 사용률 평균/최대** | 둘 다 5~10분 간격 기록 기준 |
 | 디스크 | `df` (마운트별) | 드라이브별 사용률 | 같은 목적 |
 | inode | `df -i` | 없음 | NTFS에는 해당 개념이 없다 |
 | 프로세스 | 개수 + 전체 프로세스 트리 | 개수 + 메모리 상위 15개 | Windows는 부모-자식 관계를 보지 않는다 |
@@ -118,7 +119,13 @@ run.sh
 
 ### Windows 점검의 한계
 
-* 부하·메모리는 점검 순간의 값만 본다. 점검 시각 외의 일시적 급증은 보고서에 나타나지 않는다. 이력이 필요하면 각 서버에 PerfMon 데이터 수집기를 따로 설정해야 한다.
+* 부하·메모리 이력은 `setup_tools.yml` 이 만든 PerfMon 수집기(`AI_Check`, 5분 간격)로 본다. 수집기를 만들기 전 기간은 이력이 없다.
+    * 수집 카운터: `\Processor(_Total)\% Processor Time`, `\System\Processor Queue Length`, `\Memory\Available MBytes`, `\Memory\% Committed Bytes In Use` (영어 이름 그대로 한국어 OS 에서 동작 확인)
+    * 순환 형식(`bincirc`)은 이어쓰기(`-a`)가 되지 않아 수집기를 시작할 때마다 번호 붙은 새 파일이 생긴다. 이전 기록은 이전 파일에 남는다.
+    * 용량: 파일마다 100MB 순환, 예약 작업이 지금 파일을 뺀 이전 파일 합계를 100MB 이하로 정리 → 전체 최대 200MB
+    * 이전 파일은 개수가 아니라 합계 크기로 제한한다. 점검·재부팅·수동 재시작마다 파일이 하나씩 생기므로(점검 주기 기준 주 1개, 1MB 안팎 추정) 여러 개가 쌓이고, 합계가 100MB 를 넘으면 오래된 것부터 지운다.
+    * 예약 작업 `AI_Check PerfLog`: 부팅 시(1분 지연) + 매일 03:00, 정리 후 수집기가 멈춰 있으면 시작. 수동 재시작으로 생긴 파일도 다음 실행 때 정리된다.
+    * 기록 중인 파일은 수집기가 닫기 전에는 읽을 수 없다. 그래서 점검 스크립트가 수집기를 잠깐 멈춰 읽고 정리·시작 스크립트로 바로 다시 켠다. 점검마다 새 파일이 하나 생기고, 기록 공백은 몇 초다. 점검 시점에 이미 멈춰 있던 수집기는 켜지 않고 "수집 중지"로 보고한다.
 * SSH 로그온은 4624에 접속지 IP가 `-`로 남는다. 그래서 Ansible 서버 접속 대조에는 `OpenSSH/Operational` 로그를 쓴다.
 
 ## Ansible 서버 접속 대조
@@ -142,8 +149,9 @@ Ansible 서버의 접속을 IP만으로 예외 처리하지 않고 실행 기록
 | Windows | `C:\Tools\autorunsc64.exe` | 배포 후 Microsoft 서명을 확인한다 |
 | Linux | auditd (없을 때만, RHEL 10 계열은 `audit-rules` 포함) + `/etc/audit/rules.d/ai-check.rules` | 쓰기·속성 변경 감시만. 있는 경로만 규칙에 넣고 `augenrules --load` 로 반영 |
 | Windows | 감사 정책 보안 시스템 확장·기타 개체 액세스·파일 시스템(성공), `sshd_config` SACL, OpenSSH 이벤트 로그 20MB | 하위 범주는 GUID 로 설정 (OS 언어 무관) |
+| Windows | PerfMon 수집기 `AI_Check` + 정리·시작 스크립트 `C:\Tools\ai_perflog_start.ps1` + 예약 작업 `AI_Check PerfLog` | 5분 간격, 전체 최대 200MB. "Windows 점검의 한계" 참고 |
 
-* 점검 도구는 상시 실행되는 서비스나 새 로그를 만들지 않는다.
+* 점검 도구는 상시 실행되는 서비스나 새 로그를 만들지 않는다. 예외는 Windows 성능 이력(최대 200MB, Linux sar 에 대응)이다.
 * 감사 설정은 감시 대상이 바뀔 때만 기록한다. 평소 로그 증가는 거의 없다.
 * 저장소가 응답하지 않는 서버는 패키지 설치를 5분 뒤 건너뛰고 나머지 설정을 계속한다.
 * 설치 파일은 Ansible 서버의 `files/setup/` 에 내려받는다. 저장소에는 올리지 않는다.

@@ -252,9 +252,12 @@ print()
 print(f"## 지난 점검 데이터 (참고용, {base_time:%Y-%m-%d %H:%M} 점검 원본)")
 for title, marker in (
     ("일별 1분 부하", "일별 1분 부하"),
+    ("일별 CPU 사용률", "일별 CPU 사용률"),
     ("일별 메모리 사용률", "일별 메모리 사용률"),
     ("시스템 오류 로그 요약", "시스템 오류 이상 로그 요약"),
 ):
+    if marker not in base_text:  # @ OS 에 없는 항목(리눅스의 CPU 사용률, Windows 의 1분 부하)은 건너뛴다
+        continue
     print(f"[{title}]")
     print("\n".join(section(base_text, marker)) or "(기록 없음)")
 print("[SNAPSHOT]")

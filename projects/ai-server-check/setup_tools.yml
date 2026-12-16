@@ -8,6 +8,8 @@
 #   Linux  : auditd 규칙 ai_account·ai_priv·ai_ssh·ai_autorun (쓰기·속성 변경 감시)
 #   Windows: 감사 정책 보안 시스템 확장·기타 개체 액세스·파일 시스템(성공), sshd_config 파일 감사(SACL),
 #            OpenSSH 이벤트 로그 20MB (Ansible 접속 대조용 보존 기간 확보)
+# * Windows 성능 이력(PerfMon): CPU·대기열·메모리 5분 간격. 리눅스 sar 에 대응한다.
+#   파일마다 100MB 순환, 이전 파일 합계 100MB 초과분은 정리 → 전체 최대 200MB. 재부팅 후 예약 작업이 정리·시작한다.
 
 - name: Linux 점검 도구
   hosts: all:!windows
@@ -243,3 +245,43 @@
         }
       register: win_sshlog
       changed_when: "'CHANGED' in win_sshlog.stdout"
+
+    # ! --- 성능 이력 (PerfMon) ---
+    - name: 성능 이력 정리·시작 스크립트 배포
+      ansible.windows.win_copy:
+        src: files/ai_perflog_start.ps1
+        dest: '{{ tools_dir }}\ai_perflog_start.ps1'
+
+    # * bincirc 는 이어쓰기(-a)가 되지 않아 시작할 때마다 번호 붙은 새 파일이 생긴다. (정리는 위 스크립트가 한다)
+    - name: 성능 이력 수집기 생성 (없을 때만)
+      ansible.windows.win_shell: |
+        logman query AI_Check *> $null
+        if ($LASTEXITCODE -eq 0) { return }
+        New-Item -ItemType Directory 'C:\PerfLogs\AI_Check' -Force | Out-Null
+        $ctr = '\Processor(_Total)\% Processor Time', '\System\Processor Queue Length', '\Memory\Available MBytes', '\Memory\% Committed Bytes In Use'
+        logman create counter AI_Check -c $ctr -si 00:05:00 -f bincirc -max 100 -a -o 'C:\PerfLogs\AI_Check\AI_Check' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "logman create 실패: $LASTEXITCODE" }
+        'CHANGED'
+      register: win_perf_dcs
+      changed_when: "'CHANGED' in win_perf_dcs.stdout"
+
+    - name: 성능 이력 예약 작업 (부팅 시 1분 지연 + 매일 03:00)
+      ansible.windows.win_shell: |
+        if (Get-ScheduledTask -TaskName 'AI_Check PerfLog' -ErrorAction SilentlyContinue) { return }
+        $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File "{{ tools_dir }}\ai_perflog_start.ps1"'
+        $boot = New-ScheduledTaskTrigger -AtStartup; $boot.Delay = 'PT1M'
+        $daily = New-ScheduledTaskTrigger -Daily -At '03:00'
+        Register-ScheduledTask -TaskName 'AI_Check PerfLog' -Action $a -Trigger $boot, $daily -User 'SYSTEM' -RunLevel Highest | Out-Null
+        'CHANGED'
+      register: win_perf_task
+      changed_when: "'CHANGED' in win_perf_task.stdout"
+
+    - name: 성능 이력 수집 시작 (멈춰 있을 때만)
+      ansible.windows.win_shell: |
+        if ((logman query AI_Check) -match 'Status:\s+Running') { return }
+        Start-ScheduledTask -TaskName 'AI_Check PerfLog'
+        Start-Sleep 10
+        if (-not ((logman query AI_Check) -match 'Status:\s+Running')) { throw '수집기 시작 실패' }
+        'CHANGED'
+      register: win_perf_start
+      changed_when: "'CHANGED' in win_perf_start.stdout"

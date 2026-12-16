@@ -113,9 +113,49 @@ try {
 catch { Query-Failed "시간 동기화 조회 실패: $_" }
 Separator
 
-# @ Windows 는 sar 같은 기본 이력이 없어 현재값만 수집한다.
-'시스템 부하 (현재값, 1초 간격 5회):'
-'  (Windows: 기간 이력 미수집. 일별 부하·메모리 이력 없음)'
+# @ 성능 이력: setup_tools.yml 이 만든 PerfMon 수집기(AI_Check, 5분 간격) 기록. 리눅스판 sar 일별 평균·최대에 대응한다.
+# * 파일은 수집기를 시작할 때마다 새로 생긴다(AI_Check_00000N.blg). 폴더의 파일을 모두 읽어 점검 기간만 쓴다.
+# * 기록 중인 파일은 수집기가 닫기 전에는 읽을 수 없다. 돌고 있으면 잠깐 멈춰 읽고, 정리·시작 스크립트로 바로 다시 켠다.
+# *   (점검 시점에 이미 멈춰 있던 수집기는 켜지 않고 '수집 중지'로 보고한다)
+$perf = @()
+$perfFiles = @(Get-ChildItem 'C:\PerfLogs\AI_Check' -Filter 'AI_Check*.blg' -ErrorAction SilentlyContinue)
+if (-not $perfFiles) { $perfNote = '성능 이력 수집기 없음: 기간 이력 확인 불가 (setup_tools.yml 로 배포)' }
+else {
+    $perfRunning = (logman query AI_Check) -match 'Status:\s+Running'
+    if ($perfRunning) { logman stop AI_Check | Out-Null }
+    try {
+        $perf = @(foreach ($f in (Get-ChildItem 'C:\PerfLogs\AI_Check' -Filter 'AI_Check*.blg' | Sort-Object LastWriteTime)) {
+            try { Import-Counter -Path $f.FullName -ErrorAction Stop | Where-Object { $_.Timestamp -ge $Since } } catch { }
+        })
+    } finally {
+        if ($perfRunning) {
+            if (Test-Path 'C:\Tools\ai_perflog_start.ps1') { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Tools\ai_perflog_start.ps1' | Out-Null }
+            else { logman start AI_Check | Out-Null }
+        }
+    }
+    $perfState = if (-not $perfRunning) { '수집 중지' } elseif ((logman query AI_Check) -match 'Status:\s+Running') { '수집 중' } else { '점검 후 재시작 실패' }
+    if ($perfState -eq '점검 후 재시작 실패') { Query-Failed '성능 이력 수집기 재시작 실패' }
+    $perfNote = "성능 이력: PerfMon 5분 간격, $perfState, 기간 내 $($perf.Count)건" + $(if ($perf) { " ($($perf[0].Timestamp.ToString($Fmt)) 부터)" } else { '' })
+}
+# @ 카운터 하나를 일별 평균·최대(발생 시각)로 묶는다. $Conv 로 값을 바꿀 수 있다.
+function Perf-Daily([string]$Like, [scriptblock]$Conv = { param($v) $v }) {
+    $perf | ForEach-Object {
+        $t = $_.Timestamp
+        $c = $_.CounterSamples | Where-Object { $_.Path -like $Like -and $_.Status -eq 0 } | Select-Object -First 1
+        if ($c) { [pscustomobject]@{ D = $t.ToString('yyyy-MM-dd'); T = $t.ToString('HH:mm:ss'); V = [double](& $Conv $c.CookedValue) } }
+    } | Group-Object D | Sort-Object Name | ForEach-Object {
+        $top = $_.Group | Sort-Object V -Descending | Select-Object -First 1
+        [pscustomobject]@{ D = $_.Name; Avg = ($_.Group | Measure-Object V -Average).Average; Max = $top.V; At = $top.T }
+    }
+}
+function Perf-Print([string]$Title, $Rows, [double]$Warn, [string]$Mark, [string]$Unit = '%') {
+    "  [최근 ${CheckDays}일 $Title (평균 / 최대)]"
+    if (-not $Rows) { '  (기간 내 기록 없음)'; return }
+    $Rows | ForEach-Object { '  {0}  평균 {1:N2}{4} / 최대 {2:N2}{4} ({3}){5}' -f $_.D, $_.Avg, $_.Max, $_.At, $Unit, $(if ($_.Max -gt $Warn) { "  [$Mark]" } else { '' }) }
+}
+
+'시스템 부하 (현재값 1초 간격 5회 + 기간 이력):'
+"  ($perfNote)"
 try {
     $cores = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
     $samples = 1..5 | ForEach-Object {
@@ -128,6 +168,11 @@ try {
     "  CPU 사용률(%): " + (($samples | ForEach-Object Cpu) -join ', ')
     "  프로세서 대기열 길이: " + (($samples | ForEach-Object Queue) -join ', ') + "  (코어 수의 2배 이상이 지속되면 과부하)"
 } catch { Query-Failed "CPU 부하 조회 실패: $_" }
+if ($perf) {
+    ''
+    Perf-Print '일별 CPU 사용률 %' (Perf-Daily '*\processor(_total)\% processor time') 90 '경고 임계값 초과'
+    Perf-Print '일별 프로세서 대기열' (Perf-Daily '*\system\processor queue length') (2 * $cores) '코어 수 2배 초과' ''
+}
 Separator
 
 '메모리 사용량:'
@@ -142,6 +187,13 @@ try {
         "  페이지 파일 $($_.Name): 할당 $($_.AllocatedBaseSize)MB / 현재 $($_.CurrentUsage)MB / 최대 $($_.PeakUsage)MB"
     }
 } catch { Query-Failed "메모리 조회 실패: $_" }
+if ($perf -and $os) {
+    ''
+    # * 사용률 = (전체 - 사용 가능) / 전체. 전체는 지금 값(물리 메모리)을 쓴다.
+    $totalMB = [double]$os.TotalVisibleMemorySize / 1024
+    Perf-Print '일별 메모리 사용률 %' (Perf-Daily '*\memory\available mbytes' { param($v) 100 * ($totalMB - $v) / $totalMB }) $WarningThreshold '경고 임계값 초과'
+    Perf-Print '일별 커밋 사용률 %' (Perf-Daily '*\memory\% committed bytes in use') $WarningThreshold '경고 임계값 초과'
+}
 Separator
 
 '디스크 사용량 (로컬 고정 디스크):'
