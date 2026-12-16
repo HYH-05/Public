@@ -103,10 +103,23 @@ run.sh
     * RAID 어레이 이상, SMART 실패, 재할당·대기·수정불가 섹터 → 위험 / RAID 배터리 없음·Write-Through → 주의
     * 도구·드라이버가 없어 못 본 항목은 정상이 아니라 확인 불가
 
+### 운영 상태 추가 점검의 판단 기준
+
+| 항목 | 판단 |
+|---|---|
+| 재부팅 필요·가동 기간 | **참고 정보.** 원인(패키지, Windows Update)만 적고 등급·이상 징후·조치 권고에 반영하지 않는다. 예정에 없던 재부팅(부팅 시각 변화)은 별개로 확인 필요 |
+| NIC 오류 | 수신·송신 오류나 CRC가 0이 아니면 주의, 지난 점검보다 늘면 확인 필요. 버림(dropped)만 있으면 참고 |
+| 자동 실행 | 지난 점검 대비 새 항목은 확인 필요. 그중 서명 없음·미확인, 임시·사용자 폴더 경로는 주의. 기존 항목은 서명 미확인만으로 등급을 올리지 않는다 |
+| 감사 정책 | 꺼져 있거나 auditd 미설치는 근거 없음으로 적고 등급 미반영. 지난 점검보다 약해지면 위험 |
+| 설정 변경 기록 | 패키지 관리자나 Ansible 실행 시간대의 변경은 운영 변경, 그 밖은 확인 필요 |
+| 계정·그룹 변경 | 지난 점검 대비 계정·권한 변화와 대조. 기록으로 설명되지 않는 변화는 위험 |
+| 시간 오차 | 1초 이상이면 주의 |
+| Ansible 서버 접속 | 대조 결과 일치는 정상 자동화 접속, 불일치는 확인 필요(주의) |
+
 ### Windows 점검의 한계
 
 * 부하·메모리는 점검 순간의 값만 본다. 점검 시각 외의 일시적 급증은 보고서에 나타나지 않는다. 이력이 필요하면 각 서버에 PerfMon 데이터 수집기를 따로 설정해야 한다.
-* SSH 로그온은 4624에 접속지 IP가 `-`로 남는다.
+* SSH 로그온은 4624에 접속지 IP가 `-`로 남는다. 그래서 Ansible 서버 접속 대조에는 `OpenSSH/Operational` 로그를 쓴다.
 
 ## Ansible 서버 접속 대조
 
@@ -141,6 +154,20 @@ ansible-playbook setup_tools.yml --check --diff   # 미리 보기
 ansible-playbook setup_tools.yml [--limit <호스트>]
 ```
 
+### 인터넷이 안 되는 RHEL 계열 서버
+
+저장소에 접속할 수 없는 서버는 패키지 설치 단계가 5분 뒤 실패로 넘어간다. 나머지 설정(감사 규칙 등)은 그대로 적용된다. 필요한 패키지는 Ansible 서버에서 받아 넘겨 한 번만 수동으로 설치한다. 설치 후에는 플레이북이 명령이 있는 것을 보고 설치 단계를 건너뛴다.
+
+1. Ansible 서버에서 해당 OS 버전 저장소(지원 종료 버전은 vault)의 RPM과 의존 패키지를 받는다.
+    * 예: CentOS 7 `yum-utils` → `yum-utils`, `python-kitchen`, `python-chardet`, `libxml2-python`
+    * `libxml2-python` 처럼 기존 라이브러리와 짝인 패키지는 서버에 설치된 버전(`rpm -q libxml2`)과 같은 버전을 받는다.
+2. 대상 서버 `/tmp` 로 복사하고 서명을 확인한다: `rpm -K *.rpm` (모두 OK 가 아니면 중단)
+3. 의존성을 확인한다: `rpm -qpR <패키지>.rpm`
+4. 저장소 없이 받은 파일만 설치한다: `yum -y --disablerepo='*' localinstall <파일들>`
+5. 동작을 확인하고(`needs-restarting -r`) 복사한 RPM 을 지운다.
+
+* 저장소 설정(`/etc/yum.repos.d/`)은 바꾸지 않는다. 바꾸면 이후 `yum update` 가 밀린 업데이트를 한꺼번에 설치할 수 있다.
+
 ## 준비
 
 1. `inventory.example.ini` 를 `inventory.ini` 로 복사하고 대상 호스트를 채운다.
@@ -148,7 +175,8 @@ ansible-playbook setup_tools.yml [--limit <호스트>]
     * SSH 기본 셸을 바꾸지 않았으면 인벤토리에 `ansible_shell_type=cmd`, PowerShell로 바꿨으면 `powershell` 을 지정한다.
     * 내장 Administrator 가 비활성화된 서버는 관리자 그룹의 다른 로컬 계정을 호스트별 `ansible_user` 로 지정한다.
 3. `prompts/server.md`, `prompts/server_windows.md` 의 `<ADMIN_PC_IP>` 를 관리자 PC 주소로 바꾼다. 이 주소의 원격 접속(SSH 22, RDP 3389) 로그인 성공은 정상 접속으로 분류된다.
-4. Slack 설정 파일(기본 `/root/.config/ai_check/slack.env`)에 `SLACK_BOT_TOKEN`, `SLACK_CHANNEL` 을 둔다. 저장소에는 올리지 않는다.
-5. `claude` CLI 로그인 후 `./run.sh` 로 실행한다. 일부만 점검할 때는 `./run.sh --limit windows` 처럼 대상을 제한한다.
+4. `ansible-playbook setup_tools.yml` 로 점검 보조 도구와 감사 설정을 배포한다. 서버를 추가할 때도 해당 서버에 실행한다.
+5. Slack 설정 파일(기본 `/root/.config/ai_check/slack.env`)에 `SLACK_BOT_TOKEN`, `SLACK_CHANNEL` 을 둔다. 저장소에는 올리지 않는다.
+6. `claude` CLI 로그인 후 `./run.sh` 로 실행한다. 일부만 점검할 때는 `./run.sh --limit windows` 처럼 대상을 제한한다.
 
 `reports/`, `raw/`, `baseline/` 은 서버 점검 원본이 들어가므로 저장소에 올리지 않는다.
