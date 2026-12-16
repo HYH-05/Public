@@ -102,6 +102,11 @@ try {
     $w32 = Invoke-Native { w32tm /query /status }
     if ($LASTEXITCODE -ne 0) { Query-Failed "w32tm 조회 실패 (종료 코드 $LASTEXITCODE)" }
     $w32 | Where-Object { $_.Trim() } | ForEach-Object { "  $_" }
+    # @ 시간 오차: 동기화 원본과 한 번 비교한다. 원본이 로컬 시계이거나 응답이 없으면 확인 불가다.
+    $src = ((Invoke-Native { w32tm /query /source }) -join '').Trim() -replace ',0x[0-9a-fA-F]+$', ''
+    $chart = try { Invoke-Native { w32tm /stripchart /computer:$src /samples:1 /dataonly } } catch { @() }
+    $offset = $chart | ForEach-Object { if ($_ -match ',\s*([+-]\d+\.\d+)s') { $Matches[1] } } | Select-Object -First 1
+    if ($offset) { "시간 오차(w32tm): ${offset}초 / 기준 $src" } else { "시간 오차: 확인 불가 (기준 '$src' 응답 없음)" }
 } catch [System.OperationCanceledException] { '  시간 동기화: 안 됨 (W32Time 서비스 중지)' }
 catch { Query-Failed "시간 동기화 조회 실패: $_" }
 Separator
@@ -443,11 +448,133 @@ if (-not $isVm) {
     try {
         Get-PhysicalDisk | Sort-Object DeviceId | ForEach-Object { '  {0} {1} {2:N0}GB Health={3} Op={4}' -f $_.DeviceId, $_.FriendlyName, ($_.Size / 1GB), $_.HealthStatus, ($_.OperationalStatus -join '/') }
     } catch { Query-Failed "디스크 상태 조회 실패: $_" }
+    ''
+    # @ SMART: 리눅스판과 같은 smartctl 로 같은 값(판정, 재할당·대기·수정불가 섹터, NVMe 경고·마모)을 낸다.
+    '디스크 SMART:'
+    $smartctl = @((Get-Command smartctl.exe -ErrorAction SilentlyContinue).Source, "$env:ProgramFiles\smartmontools\bin\smartctl.exe") |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if ($smartctl) {
+        try {
+            foreach ($line in (Invoke-Native { & $smartctl --scan })) {
+                if ($line -notmatch '^(\S+)\s+-d\s+(\S+)') { continue }
+                $dev = $Matches[1]; $dtype = $Matches[2]
+                $out = Invoke-Native { & $smartctl -H -i -A -d $dtype $dev }
+                $model = $out | Where-Object { $_ -match '^(Device Model|Model Number|Product):' } | Select-Object -First 1
+                $health = $out | Where-Object { $_ -match 'overall-health|SMART Health Status' } | Select-Object -First 1
+                $attrs = foreach ($o in $out) {
+                    $f = -split $o
+                    if ($f.Count -ge 10 -and $f[0] -in '5', '187', '197', '198') { "$($f[1])=$($f[9])" }
+                    elseif ($o -match '^(Critical Warning|Media and Data Integrity Errors|Percentage Used|Elements in grown defect list):\s*(.+)$') { "$($Matches[1])=$($Matches[2].Trim())" }
+                }
+                $model = if ($model) { ($model -split ':', 2)[1].Trim() } else { '모델 확인 불가' }
+                $health = if ($health) { ($health -split ':', 2)[1].Trim() } else { '판정 없음(미지원)' }
+                "  $dev ($dtype) ${model}: $health $($attrs -join ' ')"
+            }
+        } catch { Query-Failed "SMART 조회 실패: $_" }
+    } else { '  smartctl 미설치: 디스크 상태 확인 불가' }
     if ($null -ne $whPeriod) { $hwErrCount = $whPeriod.Count + $raidPeriod }
 } else { $hwErrCount = 0 }
 
-# ! --- 6. 비교용 SNAPSHOT ---
-# @ compare.py가 지난 점검과 비교하는 값. 한 줄에 "키 값" 형식, 키: disk port user sudo boot sshfail hwerr(점검 기간 WHEA+RAID 경고)
+# ! --- 6. 운영 상태 추가 점검 ---
+# * 리눅스판과 같은 항목을 같은 순서로 본다: 재부팅 필요, NIC 오류, 자동 실행, 감사 정책, 계정·그룹 변경
+# * 서버에 새 로그를 남기지 않는 조회만 쓴다.
+Print-Header '6. 운영 상태 추가 점검'
+
+# @ 재부팅 필요: Windows Update·구성 요소 서비스가 남기는 표식 키. PendingFileRenameOperations 는 일상적으로 남아 보지 않는다.
+$rebootReq = $null
+try {
+    $reasons = @()
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $reasons += 'Windows Update' }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $reasons += '구성 요소 서비스(CBS)' }
+    $rebootReq = if ($reasons) { 'yes' } else { 'no' }
+    "재부팅 필요: $(if ($reasons) { "예 ($($reasons -join ', '))" } else { '아니오' })"
+} catch { Query-Failed "재부팅 필요 여부 조회 실패: $_" }
+''
+
+'네트워크 인터페이스 오류 (어댑터 시작 이후 누적):'
+$nicErr = $null
+try {
+    $nicErr = 0
+    foreach ($a in @(Get-NetAdapter -Physical)) {
+        $st = Get-NetAdapterStatistics -Name $a.Name -ErrorAction SilentlyContinue
+        if (-not $st) { "  $($a.Name) 상태 $($a.Status) 통계 없음"; continue }
+        '  {0} 상태 {1} 속도 {2} 수신오류 {3} 송신오류 {4} 수신버림 {5} 송신버림 {6}' -f $a.Name, $a.Status, $a.LinkSpeed,
+            $st.ReceivedPacketErrors, $st.OutboundPacketErrors, $st.ReceivedDiscardedPackets, $st.OutboundDiscardedPackets
+        $nicErr += [int64]$st.ReceivedPacketErrors + [int64]$st.OutboundPacketErrors
+    }
+} catch { Query-Failed "NIC 통계 조회 실패: $_"; $nicErr = $null }
+''
+
+# @ 자동 실행: autorunsc 로 부팅·로그온·서비스·예약 작업 등 자동 실행 항목을 본다. Microsoft 서명 항목은 뺀다.
+# * 실행 인자에 비밀값이 있을 수 있어 Launch String 대신 실행 파일 경로만 낸다.
+'자동 실행 항목 (autorunsc, Microsoft 서명 항목 제외):'
+$autorunSnap = $null
+$arc = 'C:\Tools\autorunsc64.exe', 'C:\Tools\autorunsc.exe' | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($arc) {
+    $arcOut = [IO.Path]::GetTempFileName(); $arcCon = [IO.Path]::GetTempFileName()
+    try {
+        # * 콘솔 출력은 따로 버린다. (그대로 두면 깨진 문자가 보고서에 섞인다)
+        $p = Start-Process -FilePath $arc -ArgumentList '-accepteula', '-nobanner', '-a', '*', '-c', '-m', '-s', '-o', "`"$arcOut`"", '*' -NoNewWindow -PassThru -RedirectStandardOutput $arcCon
+        if (-not $p.WaitForExit(240000)) { $p.Kill(); throw 'autorunsc 시간 초과(240초)' }
+        # * 출력 파일 인코딩이 버전마다 달라 UTF-16 여부를 바이트로 판단한다.
+        $bytes = [IO.File]::ReadAllBytes($arcOut)
+        if ($bytes.Length -eq 0) { throw "autorunsc 출력 없음 (종료 코드 $($p.ExitCode))" }
+        $enc = if ($bytes.Length -gt 1 -and ($bytes[1] -eq 0 -or ($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE))) { [Text.Encoding]::Unicode } else { [Text.Encoding]::UTF8 }
+        # * Known DLLs 의 File not found 는 64비트 Windows 에 늘 있는 항목이라 뺀다. 위치만 다른 같은 항목은 한 번만 낸다.
+        $rows = @($enc.GetString($bytes).TrimStart([char]0xFEFF) | ConvertFrom-Csv |
+            Where-Object { $_.Entry -and -not ($_.Category -eq 'Known DLLs' -and $_.'Image Path' -like 'File not found*') } |
+            Sort-Object Category, Entry, 'Image Path' -Unique)
+        "  $($rows.Count)개"
+        $rows | Select-Object -First 150 | ForEach-Object {
+            '  [{0}] {1} | 서명 {2} | {3}' -f $_.Category, $_.Entry, $(if ($_.Signer) { $_.Signer } else { '없음' }), $_.'Image Path'
+        }
+        $autorunSnap = @($rows | ForEach-Object { "autorun $($_.Category) $($_.Entry)" } | Sort-Object -Unique)
+    } catch { Query-Failed "자동 실행 항목 조회 실패: $_" }
+    finally { Remove-Item $arcOut, $arcCon -ErrorAction SilentlyContinue }
+} else { '  autorunsc 없음: 자동 실행 항목 확인 불가 (setup_tools.yml 로 배포)' }
+''
+
+# @ 감사 정책: 로그인·계정 변경 이벤트가 남는 전제다. 표시 이름이 OS 언어를 따라 바뀌어 하위 범주 GUID 로 찾는다.
+'감사 정책:'
+$auditSnap = $null
+try {
+    $want = [ordered]@{
+        '{0CCE9215-69AE-11D9-BED3-505054503030}' = '로그온'
+        '{0CCE9235-69AE-11D9-BED3-505054503030}' = '사용자 계정 관리'
+        '{0CCE9237-69AE-11D9-BED3-505054503030}' = '보안 그룹 관리'
+    }
+    $ap = Invoke-Native { auditpol /get /category:* /r } | Where-Object { $_ -match '\{[0-9A-Fa-f-]{36}\}' } |
+        ConvertFrom-Csv -Header Machine, Target, Sub, Guid, Inclusion, Exclusion
+    $auditSnap = @()
+    foreach ($g in $want.Keys) {
+        $r = $ap | Where-Object { $_.Guid -eq $g } | Select-Object -First 1
+        $v = if ($r) { $r.Inclusion } else { '확인 불가' }
+        "  $($want[$g]): $v"
+        $auditSnap += "audit $($want[$g]) $v"
+    }
+} catch { Query-Failed "감사 정책 조회 실패: $_" }
+''
+
+# @ 계정·그룹 변경: Security 로그의 계정 관리 이벤트. 리눅스판의 useradd·passwd 등 명령 기록에 대응한다.
+$acctLabel = @{ 4720 = '계정 생성'; 4722 = '계정 활성화'; 4723 = '비밀번호 변경'; 4724 = '비밀번호 재설정'; 4725 = '계정 비활성화'
+    4726 = '계정 삭제'; 4738 = '계정 속성 변경'; 4732 = '로컬 그룹 구성원 추가'; 4733 = '로컬 그룹 구성원 제거' }
+"최근 ${CheckDays}일 계정·그룹 변경 기록 (Security $(($acctLabel.Keys | Sort-Object) -join ', ')):"
+$acctChg = $null
+try {
+    $ac = @(Get-Events @{ LogName = 'Security'; Id = [int[]]$acctLabel.Keys; StartTime = $Since } 2000)
+    $acctChg = $ac.Count
+    "  ${acctChg}건"
+    $ac | Select-Object -First 30 | ForEach-Object {
+        $d = @{}; ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $d[$_.Name] = "$($_.'#text')" }
+        $member = if ($d['MemberSid']) { " 구성원 $($d['MemberSid'])" } else { '' }
+        '  {0} {1} 대상 {2}\{3}{4} 실행 {5}\{6}' -f $_.TimeCreated.ToString($Fmt), $acctLabel[$_.Id], $d['TargetDomainName'], $d['TargetUserName'], $member, $d['SubjectDomainName'], $d['SubjectUserName']
+    }
+} catch { Query-Failed "계정 변경 기록 조회 실패: $_" }
+''
+
+# ! --- 7. 비교용 SNAPSHOT ---
+# @ compare.py가 지난 점검과 비교하는 값. 한 줄에 "키 값" 형식
+# @ 키: disk port user sudo boot sshfail hwerr(점검 기간 WHEA+RAID 경고) reboot nicerr autorun audit acctchg
 '### SNAPSHOT ###'
 if ($disks) { $disks | Where-Object Size | ForEach-Object { "disk $($_.DeviceID) $([math]::Round(100 * ($_.Size - $_.FreeSpace) / $_.Size))" } }
 else { Query-Failed '디스크 스냅샷 조회 실패'; 'SNAPSHOT_FIELD_FAILED disk' }
@@ -461,6 +588,11 @@ if ($os) { "boot $($os.LastBootUpTime.ToString($Fmt))" }
 else { Query-Failed '부팅 시각 조회 실패'; 'SNAPSHOT_FIELD_FAILED boot' }
 if ($null -ne $failCount) { "sshfail $failCount" } else { 'SNAPSHOT_FIELD_FAILED sshfail' }
 if ($null -ne $hwErrCount) { "hwerr $hwErrCount" } else { 'SNAPSHOT_FIELD_FAILED hwerr' }
+if ($rebootReq) { "reboot $rebootReq" } else { 'SNAPSHOT_FIELD_FAILED reboot' }
+if ($null -ne $nicErr) { "nicerr $nicErr" } else { 'SNAPSHOT_FIELD_FAILED nicerr' }
+if ($null -ne $autorunSnap) { $autorunSnap } else { 'SNAPSHOT_FIELD_FAILED autorun' }
+if ($null -ne $auditSnap) { $auditSnap } else { 'SNAPSHOT_FIELD_FAILED audit' }
+if ($null -ne $acctChg) { "acctchg $acctChg" } else { 'SNAPSHOT_FIELD_FAILED acctchg' }
 '### END SNAPSHOT ###'
 ''
 '================================================='

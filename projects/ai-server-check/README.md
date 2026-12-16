@@ -9,7 +9,8 @@ run.sh
  ├─ collect.yml          대상 서버에서 점검 스크립트 실행 → reports/<시각>/raw/<호스트>.txt
  │                         Linux: files/health_check.sh  /  Windows: files/health_check.ps1
  ├─ report_status.py     수집 상태 판정 (ok / partial / failed)
- ├─ compare.py           baseline/<호스트>.txt 와 비교 (디스크·포트·계정·관리자 권한·재부팅·로그인 실패·하드웨어 오류·오류 로그 유형)
+ ├─ compare.py           baseline/<호스트>.txt 와 비교 (디스크·포트·계정·관리자 권한·재부팅·로그인 실패·하드웨어 오류·오류 로그 유형·
+ │                         재부팅 필요·NIC 오류·자동 실행·감사 정책·계정 변경)
  ├─ claude -p            서버별 분석 (도구 비활성화)
  │                         Linux: prompts/server.md  /  Windows: prompts/server_windows.md
  ├─ claude -p            prompts/summary.md 로 종합
@@ -30,6 +31,7 @@ run.sh
 | `collect.yml` | 점검 스크립트 배포·실행·결과 회수. `windows` 그룹 여부로 Linux/Windows 블록을 나눈다 |
 | `files/health_check.sh` | Linux 점검 스크립트 |
 | `files/health_check.ps1` | Windows 점검 스크립트 (**UTF-8 BOM 으로 저장**, 없으면 PowerShell 5.1 에서 한글 파싱 실패) |
+| `setup_tools.yml` | 점검 보조 도구 설치 (처음 한 번, 서버 추가 시). `run.sh` 는 실행하지 않는다 |
 | `compare.py` | 지난 점검 대비 변화 계산 |
 | `report_status.py` | 수집/분석 상태 판정, 등급 집계 |
 | `notify_slack.py` | Slack 메시지·보고서 업로드 |
@@ -42,7 +44,7 @@ run.sh
 | 항목 | Linux | Windows | 차이 |
 |---|---|---|---|
 | 재부팅/가동시간 | `uptime -s` | `LastBootUpTime` + 재부팅/종료 이벤트(41, 1074, 6005, 6006, 6008) | Windows는 종료 요청자(1074)와 비정상 종료(41/6008)까지 본다 |
-| 시간 동기화 | `timedatectl` 동기화 여부 | W32Time 서비스 상태 + `w32tm /query /status` | 같은 목적 |
+| 시간 동기화 | `timedatectl` 동기화 여부 + 시간 오차(`chronyc tracking`, 없으면 `timedatectl timesync-status`) | W32Time 서비스 상태 + `w32tm /query /status` + 시간 오차(`w32tm /stripchart`) | 같은 목적 |
 | CPU 부하 | sar **기간 내 일별 평균/최대** | **현재값만** (1초 간격 5회) | Windows는 기본 이력이 없다 |
 | 메모리 | 현재값 + sar **일별 이력** | 현재값, 커밋 사용률, 페이지 파일 | Windows는 기본 이력이 없다 |
 | 디스크 | `df` (마운트별) | 드라이브별 사용률 | 같은 목적 |
@@ -62,7 +64,12 @@ run.sh
 | 메모리 ECC | EDAC 컨트롤러·DIMM별 수정/수정 불가 건수 (부팅 이후 누적) | WHEA 90일: 구성 요소·오류 유형별 건수, 월별 추세, 위치값(Node/Card/Module) + 메모리 모듈 목록 | Windows는 기간 추세, Linux는 부팅 이후 누적. EDAC 미로드 장비는 확인 불가 |
 | 하드웨어 오류 로그 | 커널 로그 90일 (EDAC, MCE, I/O error, ATA/NVMe 오류, md 이상) 유형별·월별 | WHEA (위와 같음) | |
 | RAID | `/proc/mdstat` + `lspci -k` 컨트롤러·드라이버 + 드라이버 오류 로그 + 관리 도구(storcli/perccli/arcconf/ssacli, PATH) 상태 | 컨트롤러 드라이버 System 로그 + 관리 프로그램 Application 로그(90일 경고 이상) + 관리 도구(PATH 또는 Program Files) 상태 | 제조사 무관. 관리 도구가 없으면 어레이·배터리는 확인 불가로 표시 |
-| 디스크 상태 | `smartctl` 판정 + 재할당·대기·수정불가 섹터, NVMe 경고·마모 (Adaptec 뒤 실제 디스크는 `-d aacraid`) | `Get-PhysicalDisk` 상태 | Windows에서 RAID 컨트롤러 뒤 디스크는 가상 디스크로만 보인다 |
+| 디스크 상태 | `smartctl` 판정 + 재할당·대기·수정불가 섹터, NVMe 경고·마모 (Adaptec 뒤 실제 디스크는 `-d aacraid`) | `Get-PhysicalDisk` 상태 + `smartctl` (같은 값) | Windows에서 RAID 컨트롤러 뒤 디스크는 가상 디스크로만 보인다 |
+| 재부팅 필요 | `/var/run/reboot-required`(Debian 계열), `needs-restarting -r`(RHEL 계열) | RebootRequired·RebootPending 레지스트리 키 | 같은 목적 |
+| NIC 오류 | sysfs 통계 (수신·송신 오류, CRC, 버림) | `Get-NetAdapterStatistics` | Linux는 부팅 이후, Windows는 어댑터 시작 이후 누적 |
+| 자동 실행 | systemd 활성 서비스·타이머, cron 파일(해시·실행 경로), cron 주기 스크립트 | `autorunsc` (Microsoft 서명 항목 제외, 서명·실행 경로) | cron 명령 인자·Launch String은 비밀값 우려로 수집하지 않는다 |
+| 감사 정책 | auditd 상태, `auditctl -s`·규칙 수 | `auditpol` 로그온·사용자 계정 관리·보안 그룹 관리 (GUID로 조회) | 로그인·계정 변경 기록이 남는 전제 확인 |
+| 계정·그룹 변경 | journal의 useradd·usermod·userdel·groupadd·groupmod·groupdel·gpasswd·passwd·chpasswd·chage | Security 4720·4722~4726·4732·4733·4738 | 기존 로그만 읽는다 |
 
 ### SNAPSHOT 키 (compare.py 비교 대상)
 
@@ -75,6 +82,13 @@ run.sh
 | `boot` | 부팅 시각 | 부팅 시각 |
 | `sshfail` | SSH 로그인 실패 건수 | 4625 로그인 실패 건수 |
 | `hwerr` | 점검 기간 커널 하드웨어 오류 건수 | 점검 기간 WHEA + RAID 경고 건수 |
+| `reboot` | 재부팅 필요 (yes/no) | 같음 |
+| `nicerr` | NIC 수신·송신 오류 합계 | 같음 |
+| `autorun` | systemd 유닛, cron 파일 해시, cron 주기 스크립트 | autorunsc 항목 (분류, 이름) |
+| `audit` | auditd 상태, 커널 감사 활성, 규칙 수 | 하위 범주별 감사 설정 |
+| `acctchg` | 점검 기간 계정·그룹 변경 기록 건수 | 같음 |
+
+* 기준선에 없던 키는 첫 회차에 비교하지 않고 "이번 점검부터 수집"으로만 표시한다.
 
 ### 하드웨어 점검 범위
 
@@ -89,6 +103,24 @@ run.sh
 
 * 부하·메모리는 점검 순간의 값만 본다. 점검 시각 외의 일시적 급증은 보고서에 나타나지 않는다. 이력이 필요하면 각 서버에 PerfMon 데이터 수집기를 따로 설정해야 한다.
 * SSH 로그온은 4624에 접속지 IP가 `-`로 남는다.
+
+## 점검 보조 도구 설치 (`setup_tools.yml`)
+
+| 대상 | 설치 | 비고 |
+|---|---|---|
+| Linux 물리 장비 | `smartmontools` | 가상 머신은 건너뛴다 |
+| RHEL 계열 | `yum-utils` (`needs-restarting`) | 명령이 없을 때만 설치한다 |
+| Windows | smartmontools 7.5 (`/SO x64,smartctl,drivedb,uninst`) | smartd 서비스는 등록하지 않는다. 설치 파일은 SHA-256으로 검증한다 |
+| Windows | `C:\Tools\autorunsc64.exe` | 배포 후 Microsoft 서명을 확인한다 |
+
+* 모두 상시 실행되는 서비스나 새 로그를 만들지 않는다.
+* 설치 파일은 Ansible 서버의 `files/setup/` 에 내려받는다. 저장소에는 올리지 않는다.
+* 도구가 없는 서버도 점검은 계속 돈다. 해당 항목만 확인 불가로 남는다.
+
+```
+ansible-playbook setup_tools.yml --check --diff   # 미리 보기
+ansible-playbook setup_tools.yml [--limit <호스트>]
+```
 
 ## 준비
 

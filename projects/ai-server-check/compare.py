@@ -102,7 +102,18 @@ for m in sorted(cd.keys() | bd.keys()):
     else:
         changes.append(f"- 디스크 {m}: 이번에 안 보임 (지난번 {bd[m]}%)")
 
-for key, label in (("port", "리스닝 포트"), ("user", "계정"), ("sudo", "관리자 권한 항목(sudoers/Administrators)")):
+# @ 지난 기준선에 키 자체가 없으면(수집 항목 추가 직후) 전부 '추가'로 나오지 않게 비교를 건너뛴다.
+first_run = set()
+for key in ("reboot", "nicerr", "autorun", "audit", "acctchg"):
+    if key in cur and key not in base:
+        changes.append(f"- {key}: 이번 점검부터 수집 (비교 기준 없음)")
+        cur.pop(key)
+        first_run.add(key)
+
+for key, label in (("port", "리스닝 포트"), ("user", "계정"), ("sudo", "관리자 권한 항목(sudoers/Administrators)"),
+                   ("autorun", "자동 실행 항목"), ("audit", "감사 정책 설정")):
+    if key in first_run:
+        continue
     c, b = cur.get(key, set()), base.get(key, set())
     changes += [f"- {label} 추가: `{x}`" for x in sorted(c - b)]
     changes += [f"- {label} 제거: `{x}`" for x in sorted(b - c)]
@@ -118,6 +129,12 @@ if cs is not None and bs is not None and cs != bs:
 ch, bh = one(cur, "hwerr"), one(base, "hwerr")
 if ch is not None and bh is not None and ch != bh:
     changes.append(f"- 하드웨어 오류 건수(Linux 커널 / Windows WHEA·RAID, 각 점검 기간 기준): {bh} → {ch}")
+
+for key, label in (("reboot", "재부팅 필요"), ("nicerr", "NIC 송수신 오류 누적(부팅·어댑터 시작 이후)"),
+                   ("acctchg", "계정·그룹 변경 기록 건수(각 점검 기간 기준)")):
+    c, b = one(cur, key), one(base, key)
+    if c is not None and b is not None and c != b:
+        changes.append(f"- {label}: {b} → {c}")
 
 # @ 오류 로그 유형: 이번에 처음 나온 것 / 사라진 것 / 두 번 다 있는데 건수가 바뀐 것
 ck, bk = log_kinds(cur_text), log_kinds(base_text)

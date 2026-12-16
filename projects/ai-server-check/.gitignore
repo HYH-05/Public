@@ -5,3 +5,4 @@ baseline/
 backup/
 .run.lock
 *.env
+files/setup/

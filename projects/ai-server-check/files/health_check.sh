@@ -123,6 +123,14 @@ echo "서버 가동 시간:   $(uptime -p)"
 ntp_sync=$(timedatectl show -p NTPSynchronized --value 2>/dev/null \
     || timedatectl status 2>/dev/null | awk -F': ' '/[Ss]ynchronized/ { print $2; exit }')
 echo "시간 동기화(NTP): ${ntp_sync:-확인 불가}"
+# @ 시간 오차: chrony 가 돌고 있으면 chronyc, 아니면 systemd-timesyncd 상태에서 읽는다.
+if chrony_out=$(chronyc tracking 2>/dev/null); then
+    echo "시간 오차(chrony): $(awk -F': ' '/^System time/ { print $2 }' <<< "$chrony_out") / 기준 $(awk -F': ' '/^Reference ID/ { print $2 }' <<< "$chrony_out")"
+elif tsync_out=$(timedatectl timesync-status 2>/dev/null); then
+    echo "시간 오차(timesyncd): $(awk -F': ' '/Offset:/ { print $2 }' <<< "$tsync_out") / 기준 $(awk -F': ' '/Server:/ { print $2 }' <<< "$tsync_out")"
+else
+    echo "시간 오차: 확인 불가 (chrony·timesyncd 응답 없음)"
+fi
 
 echo ""
 echo "-------------------------------------------------"
@@ -528,8 +536,116 @@ else
 fi
 echo ""
 
-# ! --- 6. 비교용 SNAPSHOT ---
-# @ compare.py가 지난 점검과 비교하는 값. 한 줄에 "키 값" 형식, 키: disk port user sudo boot sshfail hwerr(점검 기간 커널 하드웨어 오류)
+# ! --- 6. 운영 상태 추가 점검 ---
+# * Windows 판과 같은 항목을 같은 순서로 본다: 재부팅 필요, NIC 오류, 자동 실행, 감사 정책, 계정·그룹 변경
+# * 서버에 새 로그를 남기지 않는 조회만 쓴다.
+print_header "6. 운영 상태 추가 점검"
+
+# @ 재부팅 필요: Debian 계열은 패키지가 남기는 표식 파일, RHEL 계열은 needs-restarting 판정을 쓴다.
+reboot_req=""
+if [[ -e /var/run/reboot-required ]]; then
+    reboot_req=yes
+    echo "재부팅 필요: 예 (/var/run/reboot-required)"
+    [[ -s /var/run/reboot-required.pkgs ]] && echo "  원인 패키지: $(sort -u /var/run/reboot-required.pkgs | tr '\n' ' ')"
+elif command -v dpkg >/dev/null; then
+    reboot_req=no
+    echo "재부팅 필요: 아니오"
+elif command -v needs-restarting >/dev/null; then
+    timeout 60 needs-restarting -r >/dev/null 2>&1
+    case $? in
+        0) reboot_req=no; echo "재부팅 필요: 아니오" ;;
+        1) reboot_req=yes; echo "재부팅 필요: 예 (needs-restarting -r: 커널·핵심 라이브러리 갱신)" ;;
+        *) query_failed "needs-restarting 실행 실패" ;;
+    esac
+else
+    echo "재부팅 필요: 확인 불가 (needs-restarting 없음)"
+fi
+echo ""
+
+# @ NIC 오류: 커널 통계(sysfs)라 배포판·도구와 무관하다. 장치가 있는 인터페이스만 보고 lo·브리지·veth 는 뺀다.
+echo "네트워크 인터페이스 오류 (부팅 이후 누적):"
+nic_err=0
+for n in /sys/class/net/*; do
+    [[ -e $n/device ]] || continue
+    s=$n/statistics
+    rx_e=$(cat "$s/rx_errors"); tx_e=$(cat "$s/tx_errors"); crc=$(cat "$s/rx_crc_errors" 2>/dev/null)
+    echo "  ${n##*/} 상태 $(cat "$n/operstate") 속도 $(cat "$n/speed" 2>/dev/null || echo ?)Mb/s 수신오류 $rx_e 송신오류 $tx_e CRC ${crc:-?} 수신버림 $(cat "$s/rx_dropped") 송신버림 $(cat "$s/tx_dropped")"
+    nic_err=$((nic_err + rx_e + tx_e))
+done
+echo ""
+
+# @ 자동 실행: 부팅·주기 실행 경로의 항목. 지난 점검과 비교해 새로 생긴 것을 찾는다. (Windows 판은 autorunsc)
+# * cron 명령 인자에 비밀값이 있을 수 있어 원문 대신 실행 파일 이름과 파일 해시만 낸다.
+echo "자동 실행 항목:"
+autorun_snap=()
+if units=$(systemctl list-unit-files --state=enabled --type=service,timer --no-legend --no-pager 2>/dev/null); then
+    units=$(awk 'NF { print $1 }' <<< "$units")
+    echo "  systemd 활성 서비스·타이머 $(grep -c . <<< "$units")개: $(tr '\n' ' ' <<< "$units")" | fold -s -w 200
+    while read -r u; do [[ -n $u ]] && autorun_snap+=("autorun unit $u"); done <<< "$units"
+else
+    query_failed "systemd 유닛 목록 조회 실패"
+    autorun_snap+=("SNAPSHOT_FIELD_FAILED autorun")
+fi
+for f in /etc/crontab /etc/cron.d/* /var/spool/cron/* /var/spool/cron/crontabs/*; do
+    [[ -f $f ]] || continue
+    # * /etc 쪽 crontab 은 일정 다음에 사용자 필드가 하나 더 있다.
+    # * 명령 부분의 절대 경로(실행 파일·스크립트)를 뽑는다. 리다이렉트 대상은 빼고, 없으면 첫 단어를 쓴다.
+    sys=0; [[ $f == /etc/* ]] && sys=1
+    progs=$(awk -v sys="$sys" '!/^[[:space:]]*(#|$)/ && !/^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=/ {
+        n = ($1 ~ /^@/ ? 1 : 5) + sys; k = 0
+        for (i = n + 1; i <= NF && k < 3; i++) if ($i ~ /^\/[^ ]/ && $i != "/dev/null" && $(i - 1) !~ />$/) { p = $i; gsub(/[;|&)]+$/, "", p); print p; k++ }
+        if (!k) print $(n + 1) }' "$f" | sort -u | tr '\n' ' ')
+    hash=$(sha256sum < "$f" | cut -c1-12)
+    echo "  cron $f (해시 $hash): ${progs:-(활성 줄 없음)}"
+    autorun_snap+=("autorun cron $f $hash")
+done
+for f in /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* /etc/cron.monthly/*; do
+    [[ -f $f ]] && autorun_snap+=("autorun cron-script $f")
+done
+echo "  cron 주기 스크립트(/etc/cron.hourly·daily·weekly·monthly): $(printf '%s\n' "${autorun_snap[@]}" | grep -c ' cron-script ')개"
+echo ""
+
+# @ 감사 정책: 로그인·계정 변경 기록이 남는 전제다. 꺼져 있으면 아래 변경 기록이 비어도 근거가 되지 못한다.
+echo "감사(audit) 상태:"
+if systemctl list-unit-files auditd.service --no-legend 2>/dev/null | grep -q auditd; then
+    audit_svc=$(systemctl is-active auditd 2>/dev/null)
+else
+    audit_svc=미설치
+fi
+audit_snap=("audit auditd $audit_svc")
+# * RHEL 10 계열은 auditctl 이 audit-rules 패키지로 분리돼 auditd 만 있을 수 있다.
+if command -v auditctl >/dev/null; then
+    if audit_st=$(auditctl -s 2>/dev/null); then
+        audit_on=$(awk '$1 == "enabled" { print $2 }' <<< "$audit_st")
+        audit_rules=$(auditctl -l 2>/dev/null | grep -vc '^No rules')
+        echo "  auditd $audit_svc / 커널 감사 활성 ${audit_on:-?} / 유실 $(awk '$1 == "lost" { print $2 }' <<< "$audit_st") / 규칙 ${audit_rules}개"
+        audit_snap+=("audit enabled ${audit_on:-?}" "audit rules $audit_rules")
+    else
+        query_failed "auditctl 상태 조회 실패"
+        audit_snap=("SNAPSHOT_FIELD_FAILED audit")
+    fi
+else
+    echo "  auditd $audit_svc / auditctl 없음: 커널 감사 활성 여부·규칙 확인 불가"
+fi
+echo ""
+
+# @ 계정·그룹 변경: 계정 관리 명령이 journal 에 남긴 기록. auth.log·secure 를 따로 읽지 않아 배포판과 무관하다.
+echo "최근 ${CHECK_DAYS}일 계정·그룹 변경 기록 (useradd·usermod·userdel·groupadd·groupmod·groupdel·gpasswd·passwd·chpasswd·chage):"
+acct_chg=""
+if acct_log=$(journalctl --since "$SINCE" --no-pager -o short-iso _COMM=useradd _COMM=usermod _COMM=userdel \
+        _COMM=groupadd _COMM=groupmod _COMM=groupdel _COMM=gpasswd _COMM=passwd _COMM=chpasswd _COMM=chage 2>/dev/null); then
+    acct_log=$(grep -v '^-- ' <<< "$acct_log")
+    acct_chg=$(grep -c . <<< "$acct_log")
+    echo "  ${acct_chg}건"
+    [[ -n $acct_log ]] && tail -n 30 <<< "$acct_log" | sed 's/^/  /'
+else
+    query_failed "계정 변경 기록 조회 실패"
+fi
+echo ""
+
+# ! --- 7. 비교용 SNAPSHOT ---
+# @ compare.py가 지난 점검과 비교하는 값. 한 줄에 "키 값" 형식
+# @ 키: disk port user sudo boot sshfail hwerr(점검 기간 커널 하드웨어 오류) reboot nicerr autorun audit acctchg
 echo "### SNAPSHOT ###"
 df -P -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | awk 'NR > 1 { sub("%", "", $5); print "disk", $6, $5 }' || { query_failed '디스크 스냅샷 조회 실패'; echo 'SNAPSHOT_FIELD_FAILED disk'; }
 ss -Htuln 2>/dev/null | awk '{ print "port", $1, $5 }' | sort -u || { query_failed '포트 스냅샷 조회 실패'; echo 'SNAPSHOT_FIELD_FAILED port'; }
@@ -548,6 +664,10 @@ if boot_time=$(uptime -s); then echo "boot $boot_time"; else
 fi
 if (( ssh_rc == 0 )); then echo "sshfail $ssh_fail"; else echo 'SNAPSHOT_FIELD_FAILED sshfail'; fi
 if [[ -n $hw_err_count ]]; then echo "hwerr $hw_err_count"; else echo 'SNAPSHOT_FIELD_FAILED hwerr'; fi
+if [[ -n $reboot_req ]]; then echo "reboot $reboot_req"; else echo 'SNAPSHOT_FIELD_FAILED reboot'; fi
+echo "nicerr $nic_err"
+printf '%s\n' "${autorun_snap[@]}" "${audit_snap[@]}" | sort -u
+if [[ -n $acct_chg ]]; then echo "acctchg $acct_chg"; else echo 'SNAPSHOT_FIELD_FAILED acctchg'; fi
 echo "### END SNAPSHOT ###"
 echo ""
 

@@ -1,0 +1,136 @@
+---
+# ! 점검 보조 도구 설치. 처음 한 번, 그리고 서버를 추가할 때 실행한다. (run.sh 는 실행하지 않는다)
+# @ 사용: ansible-playbook setup_tools.yml [--limit <호스트>] [--check --diff]
+# * 설치하는 것은 상시 실행되는 서비스·로그를 만들지 않는 도구만이다.
+#   Linux  : smartmontools(물리 장비), needs-restarting(RHEL 계열, yum-utils)
+#   Windows: smartmontools(smartctl·드라이브 DB만, smartd 서비스 없음), Sysinternals autorunsc
+
+- name: Linux 점검 도구
+  hosts: all:!windows
+  become: yes
+  gather_facts: yes
+  gather_subset: [min, virtual]
+  tasks:
+    - name: smartmontools (물리 장비)
+      ansible.builtin.package:
+        name: smartmontools
+        state: present
+      timeout: 300  # 저장소가 응답하지 않는 서버가 전체를 붙잡지 않게 한다
+      when: ansible_virtualization_role | default('') != 'guest'
+
+    - name: needs-restarting 확인 (RHEL 계열)
+      ansible.builtin.shell: command -v needs-restarting
+      register: needs_restarting
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: ansible_os_family == 'RedHat'
+
+    # @ RHEL 7~10 모두 yum-utils 에 들어 있다.
+    - name: needs-restarting 설치 (RHEL 계열, 없을 때만)
+      ansible.builtin.package:
+        name: yum-utils
+        state: present
+      timeout: 300  # 저장소가 응답하지 않는 서버가 전체를 붙잡지 않게 한다
+      when: ansible_os_family == 'RedHat' and needs_restarting.rc != 0
+
+- name: Windows 점검 도구
+  hosts: windows
+  gather_facts: no
+  vars:
+    tools_dir: 'C:\Tools'
+    setup_dir: "{{ playbook_dir }}/files/setup"
+    smart_installer: smartmontools-7.5.win32-setup.exe
+    smart_url: https://github.com/smartmontools/smartmontools/releases/download/RELEASE_7_5/smartmontools-7.5.win32-setup.exe
+    # @ 배포처 md5(bb1e199ad6a3db3e1c27ae54b835cbd5)와 대조해 고정한 값
+    smart_sha256: 896337fcc253220614cf8cdbd5cf2321c5aa326a37a04160a672a281e6104c70
+    smartctl_path: 'C:\Program Files\smartmontools\bin\smartctl.exe'
+  tasks:
+    # ! --- 설치 파일 준비 (Ansible 서버, 한 번만) ---
+    # * 대상 서버를 바꾸지 않으므로 --check 에서도 실행한다.
+    - name: 설치 파일 폴더
+      ansible.builtin.file:
+        path: "{{ setup_dir }}"
+        state: directory
+        mode: '0700'
+      delegate_to: localhost
+      run_once: true
+      check_mode: false
+
+    - name: smartmontools 설치 파일 내려받기 (해시 검증)
+      ansible.builtin.get_url:
+        url: "{{ smart_url }}"
+        dest: "{{ setup_dir }}/{{ smart_installer }}"
+        checksum: "sha256:{{ smart_sha256 }}"
+        mode: '0600'
+      delegate_to: localhost
+      run_once: true
+      check_mode: false
+
+    - name: Sysinternals Autoruns 내려받기
+      ansible.builtin.get_url:
+        url: https://download.sysinternals.com/files/Autoruns.zip
+        dest: "{{ setup_dir }}/Autoruns.zip"
+        mode: '0600'
+      delegate_to: localhost
+      run_once: true
+      check_mode: false
+
+    - name: autorunsc64.exe 꺼내기
+      ansible.builtin.unarchive:
+        src: "{{ setup_dir }}/Autoruns.zip"
+        dest: "{{ setup_dir }}"
+        include: [autorunsc64.exe]
+        remote_src: yes
+        creates: "{{ setup_dir }}/autorunsc64.exe"
+      delegate_to: localhost
+      run_once: true
+      check_mode: false
+
+    # ! --- 대상 서버 ---
+    - name: 도구 폴더
+      ansible.windows.win_file:
+        path: "{{ tools_dir }}"
+        state: directory
+
+    - name: autorunsc 배포
+      ansible.windows.win_copy:
+        src: "{{ setup_dir }}/autorunsc64.exe"
+        dest: '{{ tools_dir }}\autorunsc64.exe'
+
+    # * 내려받은 파일이 Microsoft 서명이 아니면 실패로 멈춘다.
+    - name: autorunsc 서명 확인
+      ansible.windows.win_shell: |
+        $s = Get-AuthenticodeSignature '{{ tools_dir }}\autorunsc64.exe'
+        if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+            throw "서명 불일치: $($s.Status) $($s.SignerCertificate.Subject)"
+        }
+      changed_when: false
+
+    - name: smartctl 설치 여부
+      ansible.windows.win_stat:
+        path: "{{ smartctl_path }}"
+      register: smartctl_bin
+
+    - name: smartmontools 설치
+      when: not smartctl_bin.stat.exists
+      block:
+        - name: 설치 파일 복사
+          ansible.windows.win_copy:
+            src: "{{ setup_dir }}/{{ smart_installer }}"
+            dest: '{{ tools_dir }}\{{ smart_installer }}'
+
+        # @ /SO: 64비트 smartctl·드라이브 DB·제거 프로그램만 고른다. smartd 서비스는 설치 프로그램이 등록하지 않는다.
+        - name: 무인 설치
+          ansible.windows.win_package:
+            path: '{{ tools_dir }}\{{ smart_installer }}'
+            arguments: /S /SO x64,smartctl,drivedb,uninst
+            creates_path: "{{ smartctl_path }}"
+            state: present
+          # * --check 에서는 설치 파일이 복사되지 않아 이 단계가 실패한다.
+          ignore_errors: "{{ ansible_check_mode }}"
+      always:
+        - name: 설치 파일 제거
+          ansible.windows.win_file:
+            path: '{{ tools_dir }}\{{ smart_installer }}'
+            state: absent
