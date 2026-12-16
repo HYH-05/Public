@@ -49,6 +49,7 @@ run.sh
 | 시간 동기화 | `timedatectl` 동기화 여부 + 시간 오차(`chronyc tracking`, 없으면 `timedatectl timesync-status`) | W32Time 서비스 상태 + `w32tm /query /status` + 시간 오차(`w32tm /stripchart`) | 같은 목적 |
 | CPU 부하 | 현재 부하 + sar **일별 1분 부하 평균/최대** | 현재값(1초 간격 5회) + PerfMon **일별 CPU 사용률·프로세서 대기열 평균/최대** | Linux는 부하(load), Windows는 사용률(%)과 대기열 |
 | 메모리 | 현재값 + sar **일별 사용률 평균/최대** | 현재값·커밋·페이지 파일 + PerfMon **일별 메모리·커밋 사용률 평균/최대** | 둘 다 5~10분 간격 기록 기준 |
+| 스왑 | 현재 사용률 + sar **일별 %swpused 평균/최대** | 커밋 사용률·페이지 파일 (위 메모리 행) | Windows는 커밋 사용률이 같은 역할 |
 | 디스크 | `df` (마운트별) | 드라이브별 사용률 | 같은 목적 |
 | inode | `df -i` | 없음 | NTFS에는 해당 개념이 없다 |
 | 프로세스 | 개수 + 전체 프로세스 트리 | 개수 + 메모리 상위 15개 | Windows는 부모-자식 관계를 보지 않는다 |
@@ -61,7 +62,7 @@ run.sh
 | 시스템 오류 로그 | journal err 이상 요약 + 원문 | System·Application 치명/오류 요약 + 원문 | Windows는 앱 오류 수준이 이벤트 로그에 남아 앱 오류도 잡힌다 |
 | 로그인 성공 | `last` 전체 | 4624 중 대화형·네트워크·잠금해제·RDP·캐시 | 서비스/시스템 로그온 제외 |
 | 로그인 실패 | SSH 실패 | 4625 전체 (SSH, RDP, 네트워크) | Windows가 범위가 더 넓다 |
-| 업데이트·백신 | 없음 | 마지막 업데이트 설치일, Defender 상태 | Windows에만 있다 |
+| 업데이트·백신 | 마지막 패키지 갱신일·최근 갱신 목록 (Debian 계열 dpkg 로그, RHEL 계열 rpm 설치 시각) + 설치된 최신 커널·실행 중 커널 | 마지막 업데이트 설치일, Defender 상태 | RHEL 계열 rpm 기록은 설치·갱신을 구분하지 않는다. 백신은 Windows에만 있다 |
 | 장비 정보 | DMI 제조사·모델·BIOS, `systemd-detect-virt` | `Win32_ComputerSystem`·`Win32_BIOS` | 가상 머신이면 아래 하드웨어 항목은 건너뛴다 |
 | 메모리 ECC | EDAC 컨트롤러·DIMM별 수정/수정 불가 건수 (부팅 이후 누적) | WHEA 90일: 구성 요소·오류 유형별 건수, 월별 추세, 위치값(Node/Card/Module) + 메모리 모듈 목록 | Windows는 기간 추세, Linux는 부팅 이후 누적. EDAC 미로드 장비는 확인 불가 |
 | 하드웨어 오류 로그 | 커널 로그 90일 (EDAC, MCE, I/O error, ATA/NVMe 오류, md 이상) 유형별·월별 | WHEA (위와 같음) | |

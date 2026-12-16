@@ -40,10 +40,10 @@ query_failed() {
     echo "[조회 실패] $*"
 }
 
-# sysstat 버전에 따라 열 위치가 달라지므로 헤더 이름으로 읽는다.
-sar_memory() {
-    awk -v day="$1" -v warn=80 '
-      /%memused/ {for(i=1;i<=NF;i++) if($i=="%memused") col=i; next}
+# sysstat 버전에 따라 열 위치가 달라지므로 헤더 이름으로 읽는다. 인자: 날짜, 열 이름(%memused, %swpused)
+sar_pct() {
+    awk -v day="$1" -v name="$2" -v warn=80 '
+      $0 ~ name {for(i=1;i<=NF;i++) if($i==name) col=i; next}
       col && $1 ~ /^[0-9][0-9]:/ && $col ~ /^[0-9.]+$/ {
         v=$col+0; if(v<0 || v>100) exit 1
         sum+=v; count++; if(count==1 || v>max) {max=v; at=$1}
@@ -183,13 +183,30 @@ if command -v sar >/dev/null; then
     history_count=0
     while read -r day f; do
         history_count=$((history_count + 1))
-        if ! LC_ALL=C sar -r -f "$f" | sar_memory "$day"; then
+        if ! LC_ALL=C sar -r -f "$f" | sar_pct "$day" %memused; then
             query_failed "$day 메모리 이력 파싱 실패"
         fi
     done < <(sa_files)
     (( history_count > 0 )) || query_failed "기간 내 sar 메모리 기록 없음"
 else
     query_failed "sar 미설치: 메모리 이력 확인 불가"
+fi
+
+# @ 스왑: 메모리가 모자라면 쓰기 시작한다. 현재값과 sar 일별 %swpused (Windows 판의 페이지 파일·커밋 사용률에 대응)
+echo ""
+read -r swap_total swap_free < <(awk '/^SwapTotal:/ {t=$2} /^SwapFree:/ {f=$2} END {print t+0, f+0}' /proc/meminfo)
+if (( swap_total == 0 )); then
+    echo "  스왑: 없음"
+else
+    awk -v t="$swap_total" -v f="$swap_free" 'BEGIN { printf "  현재 스왑 사용률: %.0f%% (사용 %.1fGB / 전체 %.1fGB)\n", 100*(t-f)/t, (t-f)/1048576, t/1048576 }'
+    echo "  [최근 ${CHECK_DAYS}일 일별 스왑 사용률 %swpused (평균 / 최대)]"
+    if command -v sar >/dev/null; then
+        while read -r day f; do
+            LC_ALL=C sar -S -f "$f" 2>/dev/null | sar_pct "$day" %swpused || query_failed "$day 스왑 이력 파싱 실패"
+        done < <(sa_files)
+    else
+        echo "  (sar 미설치: 스왑 이력 확인 불가)"
+    fi
 fi
 
 echo ""
@@ -334,6 +351,39 @@ echo "암호화된 패스워드 확인 (UID >= 1000 사용자):"
 # @ 해시값은 외부(AI)로 전송되므로 알고리즘 ID만 남기고 마스킹한다. (!, *, 빈 값 등 잠금 상태는 유지)
 awk -F: 'NR==FNR { if ($3 >= 1000) users[$1]; next } ($1 in users) { print }' /etc/passwd /etc/shadow \
     | sed -E 's/^([^:]*):(!*)\$([^$:]+)\$[^:]*:/\1:\2$\3$<masked>:/'
+echo ""
+echo "-------------------------------------------------"
+echo ""
+
+# @ 보안 업데이트: 마지막 패키지 갱신 시각과 최근 갱신 패키지. (Windows 판의 마지막 업데이트 설치일에 대응)
+# * 기존 기록만 읽는다: Debian 계열은 dpkg 로그(회전본 포함), RHEL 계열은 rpm 설치 시각(설치·갱신 구분 없음).
+echo "보안 업데이트 (패키지 갱신 기록):"
+if command -v dpkg >/dev/null; then
+    upgrades=$(zcat -f /var/log/dpkg.log* 2>/dev/null | awk '$3 == "upgrade" { print $1, $2, $4, $6 }' | sort)
+    if [[ -n $upgrades ]]; then
+        last_day=$(tail -n 1 <<< "$upgrades" | cut -d' ' -f1)
+        echo "  마지막 패키지 갱신: $last_day ($(( ($(date +%s) - $(date -d "$last_day" +%s)) / 86400 ))일 전), 그날 $(grep -c "^$last_day " <<< "$upgrades")개"
+        echo "  [최근 갱신 10건]"
+        tail -n 10 <<< "$upgrades" | sed 's/^/  /'
+    else
+        echo "  dpkg 로그에 갱신 기록 없음 (로그 보존 기간 안에 갱신하지 않음)"
+    fi
+elif command -v rpm >/dev/null; then
+    # * head 가 먼저 끝나면 rpm 이 SIGPIPE 로 실패 코드를 내므로(pipefail) 목록은 결과 유무로 판단한다.
+    rpm_last=$(rpm -qa --last 2>/dev/null | head -n 10)
+    if [[ -n $rpm_last ]]; then
+        last_ts=$(head -n 1 <<< "$rpm_last" | sed -E 's/^[^ ]+ +//')
+        echo "  마지막 패키지 설치·갱신: $last_ts ($(( ($(date +%s) - $(date -d "$last_ts" +%s)) / 86400 ))일 전)"
+        # * 같은 날 여러 커널이 설치되면 설치 시각 순서가 의미 없어 버전 순으로 고른다.
+        echo "  설치된 최신 커널: $(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH} (설치 %{INSTALLTIME:date})\n' kernel kernel-core 2>/dev/null | grep -v 'not installed' | sort -V | tail -n 1) / 실행 중: $(uname -r)"
+        echo "  [최근 설치·갱신 10건]"
+        sed -E 's/ +/ /; s/^/  /' <<< "$rpm_last"
+    else
+        query_failed "rpm 설치 기록 조회 실패"
+    fi
+else
+    echo "  패키지 관리자(dpkg/rpm) 없음: 확인 불가"
+fi
 echo ""
 
 
