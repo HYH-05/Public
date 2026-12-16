@@ -58,6 +58,9 @@ sar_memory() {
 CHECK_DAYS=${1:-7}
 [[ $CHECK_DAYS =~ ^[0-9]+$ ]] || CHECK_DAYS=7
 readonly CHECK_DAYS
+# @ 두 번째·세 번째 인자: Ansible 서버 IP, Ansible 키 지문(공백 구분) (run.sh 가 넘긴다).
+# @ SSH 접속 원본에서 이 IP 또는 이 키의 접속만 그대로 남기고 나머지는 접속지별 건수로 줄인다. (NAT 너머 서버는 IP가 다르게 보인다)
+readonly ANSIBLE_IP=${2:-} ANSIBLE_KEYS=${3:-}
 readonly SINCE="${CHECK_DAYS} days ago"
 
 # @ 디스크 및 메모리 사용량 경고 임계값 (%)
@@ -629,6 +632,35 @@ else
 fi
 echo ""
 
+# @ 설정 변경 감사 기록: setup_tools.yml 이 배포한 auditd 규칙(키 ai_*)에 걸린 변경. 누가(auid) 무엇으로(exe) 어떤 파일을 바꿨는지 낸다.
+# * 규칙을 올릴 때(부팅 포함) auditctl 이 남기는 기록은 변경이 아니므로 뺀다.
+echo "최근 ${CHECK_DAYS}일 설정 변경 감사 기록 (auditd 규칙 ai_account·ai_priv·ai_ssh·ai_autorun):"
+cfg_chg=""
+ai_rules=$(auditctl -l 2>/dev/null | grep -c -- '-k ai_')
+if [[ $audit_svc != active ]] || ! command -v ausearch >/dev/null; then
+    echo "  auditd 비활성 또는 미설치: 확인 불가"
+elif (( ai_rules == 0 )); then
+    echo "  감사 규칙(ai_*) 없음: 확인 불가 (setup_tools.yml 로 배포)"
+else
+    cfg_log=$(for k in ai_account ai_priv ai_ssh ai_autorun; do
+        # * -ts 날짜는 로캘 형식(%x, C 로캘은 연도 두 자리)만 받는다.
+        # * 표준 입력이 터미널이 아니면 ausearch 는 표준 입력을 읽으므로 --input-logs 로 감사 로그를 지정한다.
+        ausearch --input-logs -i -k "$k" -ts "$(date -d "$SINCE" +%x)" "$(date -d "$SINCE" +%T)" 2>/dev/null | awk -v k="$k" '
+            function out() { if (t != "" && exe !~ /\/auditctl$/) print t, k, (name == "" ? "-" : name), exe, auid; t = name = exe = auid = "" }
+            /^----/ { out(); next }
+            /^type=PATH/ && name == "" && !/nametype=PARENT/ { for (i = 1; i <= NF; i++) if ($i ~ /^name=/ && $i != "name=(null)") name = substr($i, 6) }
+            /^type=SYSCALL/ {
+                if (match($0, /msg=audit\([^)]*\)/)) { d = substr($0, RSTART + 10, 17); t = "20" substr(d, 7, 2) "-" substr(d, 1, 2) "-" substr(d, 4, 2) " " substr(d, 10, 8) }
+                for (i = 1; i <= NF; i++) { if ($i ~ /^exe=/) exe = $i; if ($i ~ /^auid=/) auid = $i }
+            }
+            END { out() }'
+    done | sort)
+    cfg_chg=$(grep -c . <<< "$cfg_log")
+    echo "  ${cfg_chg}건 (규칙 ${ai_rules}개)"
+    [[ -n $cfg_log ]] && tail -n 30 <<< "$cfg_log" | sed 's/^/  /'
+fi
+echo ""
+
 # @ 계정·그룹 변경: 계정 관리 명령이 journal 에 남긴 기록. auth.log·secure 를 따로 읽지 않아 배포판과 무관하다.
 echo "최근 ${CHECK_DAYS}일 계정·그룹 변경 기록 (useradd·usermod·userdel·groupadd·groupmod·groupdel·gpasswd·passwd·chpasswd·chage):"
 acct_chg=""
@@ -645,7 +677,7 @@ echo ""
 
 # ! --- 7. 비교용 SNAPSHOT ---
 # @ compare.py가 지난 점검과 비교하는 값. 한 줄에 "키 값" 형식
-# @ 키: disk port user sudo boot sshfail hwerr(점검 기간 커널 하드웨어 오류) reboot nicerr autorun audit acctchg
+# @ 키: disk port user sudo boot sshfail hwerr(점검 기간 커널 하드웨어 오류) reboot nicerr autorun audit acctchg cfgchg
 echo "### SNAPSHOT ###"
 df -P -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | awk 'NR > 1 { sub("%", "", $5); print "disk", $6, $5 }' || { query_failed '디스크 스냅샷 조회 실패'; echo 'SNAPSHOT_FIELD_FAILED disk'; }
 ss -Htuln 2>/dev/null | awk '{ print "port", $1, $5 }' | sort -u || { query_failed '포트 스냅샷 조회 실패'; echo 'SNAPSHOT_FIELD_FAILED port'; }
@@ -668,7 +700,20 @@ if [[ -n $reboot_req ]]; then echo "reboot $reboot_req"; else echo 'SNAPSHOT_FIE
 echo "nicerr $nic_err"
 printf '%s\n' "${autorun_snap[@]}" "${audit_snap[@]}" | sort -u
 if [[ -n $acct_chg ]]; then echo "acctchg $acct_chg"; else echo 'SNAPSHOT_FIELD_FAILED acctchg'; fi
+if [[ -n $cfg_chg ]]; then echo "cfgchg $cfg_chg"; else echo 'SNAPSHOT_FIELD_FAILED cfgchg'; fi
 echo "### END SNAPSHOT ###"
+echo ""
+
+# ! --- 8. SSH 접속 성공 원본 ---
+# @ compare.py 가 Ansible 서버 접속을 Ansible 실행 시각·키와 대조하는 데 쓴다. 분석(AI) 입력에서는 빠진다.
+# @ 한 줄: 시각 계정 접속지 인증방식 키지문(없으면 -). 그 밖의 접속지는 "count 접속지 건수"
+echo "### SSH_ACCEPTED ###"
+journalctl --since "$SINCE" --no-pager -o short-iso _COMM=sshd _COMM=sshd-session 2>/dev/null | awk -v aip="$ANSIBLE_IP" -v akeys=" $ANSIBLE_KEYS " '{
+    for (i = 4; i <= NF; i++) if ($i == "Accepted") {
+        if (aip == "" || $(i + 5) == aip || ($NF ~ /^SHA256:/ && index(akeys, " " $NF " "))) print $1, $(i + 3), $(i + 5), $(i + 1), ($NF ~ /^SHA256:/ ? $NF : "-"); else n[$(i + 5)]++
+        break } }
+    END { for (k in n) print "count", k, n[k] }' | tail -n 3000
+echo "### END SSH_ACCEPTED ###"
 echo ""
 
 echo "================================================="

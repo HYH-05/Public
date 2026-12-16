@@ -1,9 +1,13 @@
 ---
 # ! 점검 보조 도구 설치. 처음 한 번, 그리고 서버를 추가할 때 실행한다. (run.sh 는 실행하지 않는다)
 # @ 사용: ansible-playbook setup_tools.yml [--limit <호스트>] [--check --diff]
-# * 설치하는 것은 상시 실행되는 서비스·로그를 만들지 않는 도구만이다.
+# * 점검 도구는 상시 실행되는 서비스·로그를 만들지 않는 것만 설치한다.
 #   Linux  : smartmontools(물리 장비), needs-restarting(RHEL 계열, yum-utils)
 #   Windows: smartmontools(smartctl·드라이브 DB만, smartd 서비스 없음), Sysinternals autorunsc
+# * 감사 설정은 정해 둔 설정 파일·자동 실행 경로가 바뀔 때만 기록한다. (평소 로그 증가 없음)
+#   Linux  : auditd 규칙 ai_account·ai_priv·ai_ssh·ai_autorun (쓰기·속성 변경 감시)
+#   Windows: 감사 정책 보안 시스템 확장·기타 개체 액세스·파일 시스템(성공), sshd_config 파일 감사(SACL),
+#            OpenSSH 이벤트 로그 20MB (Ansible 접속 대조용 보존 기간 확보)
 
 - name: Linux 점검 도구
   hosts: all:!windows
@@ -16,6 +20,7 @@
         name: smartmontools
         state: present
       timeout: 300  # 저장소가 응답하지 않는 서버가 전체를 붙잡지 않게 한다
+      ignore_errors: true  # * 선택 도구라 설치 실패가 감사 규칙 배포를 막지 않게 한다
       when: ansible_virtualization_role | default('') != 'guest'
 
     - name: needs-restarting 확인 (RHEL 계열)
@@ -32,7 +37,69 @@
         name: yum-utils
         state: present
       timeout: 300  # 저장소가 응답하지 않는 서버가 전체를 붙잡지 않게 한다
+      ignore_errors: true  # * 선택 도구라 설치 실패가 감사 규칙 배포를 막지 않게 한다
       when: ansible_os_family == 'RedHat' and needs_restarting.rc != 0
+
+    # ! --- auditd 감사 규칙 ---
+    # * RHEL 10 계열은 auditctl·augenrules 가 audit-rules 패키지로 분리됐다.
+    - name: auditd 도구 확인
+      ansible.builtin.shell: command -v auditd && command -v augenrules && command -v ausearch
+      register: audit_tools
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: auditd 설치 (없을 때만)
+      ansible.builtin.package:
+        name: "{{ ['auditd'] if ansible_os_family == 'Debian' else (['audit', 'audit-rules'] if ansible_distribution_major_version | int >= 10 else ['audit']) }}"
+        state: present
+      timeout: 300  # 저장소가 응답하지 않는 서버가 전체를 붙잡지 않게 한다
+      when: audit_tools.rc != 0
+
+    - name: auditd 서비스
+      ansible.builtin.service:
+        name: auditd
+        state: started
+        enabled: yes
+      ignore_errors: "{{ ansible_check_mode }}"  # * --check 에서는 설치 전이라 서비스가 없을 수 있다
+
+    # * 없는 경로를 감시 규칙에 넣으면 규칙 반영이 실패하므로 있는 경로만 넣는다.
+    - name: 감시 경로 확인
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      loop: "{{ audit_watch }}"
+      register: audit_paths
+
+    - name: 감사 규칙 파일
+      ansible.builtin.copy:
+        dest: /etc/audit/rules.d/ai-check.rules
+        mode: '0640'
+        content: |
+          # ai-server-check: 설정 파일·자동 실행 경로 변경 감시 (쓰기·속성 변경만)
+          {% for r in audit_paths.results if r.stat.exists %}
+          -w {{ r.item.path }} -p wa -k {{ r.item.key }}
+          {% endfor %}
+      register: audit_rules_file
+
+    # * RHEL 계열은 auditd 재시작이 막혀 있어 augenrules 로 규칙만 다시 올린다.
+    - name: 감사 규칙 반영
+      ansible.builtin.command: augenrules --load
+      when: audit_rules_file.changed
+
+  vars:
+    audit_watch:
+      - { path: /etc/passwd, key: ai_account }
+      - { path: /etc/shadow, key: ai_account }
+      - { path: /etc/group, key: ai_account }
+      - { path: /etc/gshadow, key: ai_account }
+      - { path: /etc/sudoers, key: ai_priv }
+      - { path: /etc/sudoers.d, key: ai_priv }
+      - { path: /etc/ssh/sshd_config, key: ai_ssh }
+      - { path: /etc/ssh/sshd_config.d, key: ai_ssh }
+      - { path: /etc/crontab, key: ai_autorun }
+      - { path: /etc/cron.d, key: ai_autorun }
+      - { path: /var/spool/cron, key: ai_autorun }
+      - { path: /etc/systemd/system, key: ai_autorun }
 
 - name: Windows 점검 도구
   hosts: windows
@@ -134,3 +201,45 @@
           ansible.windows.win_file:
             path: '{{ tools_dir }}\{{ smart_installer }}'
             state: absent
+
+    # ! --- 감사 설정 ---
+    # @ 하위 범주 GUID: 보안 시스템 확장(4697 서비스 설치), 기타 개체 액세스(4698~4702 예약 작업), 파일 시스템(4663, SACL 건 파일만)
+    # * 표시 이름이 OS 언어를 따라 바뀌어 GUID 로 설정한다. 실패 감사는 기존 설정을 그대로 둔다.
+    - name: 감사 정책 (성공 감사 켜기)
+      ansible.windows.win_shell: |
+        foreach ($g in '{0CCE9211-69AE-11D9-BED3-505054503030}', '{0CCE9227-69AE-11D9-BED3-505054503030}', '{0CCE921D-69AE-11D9-BED3-505054503030}') {
+            $before = auditpol /get /subcategory:$g /r | Out-String
+            auditpol /set /subcategory:$g /success:enable | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "auditpol 설정 실패: $g" }
+            if ((auditpol /get /subcategory:$g /r | Out-String) -ne $before) { "CHANGED $g" }
+        }
+      register: win_auditpol
+      changed_when: "'CHANGED' in win_auditpol.stdout"
+
+    # * 감사 항목은 sshd_config 한 파일에만 건다. 다른 파일 접근은 기록되지 않는다.
+    - name: sshd_config 파일 감사(SACL)
+      ansible.windows.win_shell: |
+        $p = "$env:ProgramData\ssh\sshd_config"
+        if (-not (Test-Path $p)) { 'NOFILE'; return }
+        $everyone = New-Object Security.Principal.SecurityIdentifier('S-1-1-0')
+        $rights = [Security.AccessControl.FileSystemRights]'Write, Delete, ChangePermissions, TakeOwnership'
+        $item = Get-Item $p
+        $sec = $item.GetAccessControl('Audit')
+        $has = $sec.GetAuditRules($true, $false, [Security.Principal.SecurityIdentifier]) |
+            Where-Object { $_.IdentityReference -eq $everyone -and ($_.FileSystemRights -band $rights) -eq $rights }
+        if ($has) { return }
+        $sec.AddAuditRule((New-Object Security.AccessControl.FileSystemAuditRule($everyone, $rights, 'Success')))
+        $item.SetAccessControl($sec)
+        'CHANGED'
+      register: win_sacl
+      changed_when: "'CHANGED' in win_sacl.stdout"
+
+    - name: OpenSSH 이벤트 로그 크기 (20MB)
+      ansible.windows.win_shell: |
+        if ((Get-WinEvent -ListLog OpenSSH/Operational).MaximumSizeInBytes -lt 20MB) {
+            wevtutil sl OpenSSH/Operational /ms:20971520
+            if ($LASTEXITCODE -ne 0) { throw 'wevtutil 실패' }
+            'CHANGED'
+        }
+      register: win_sshlog
+      changed_when: "'CHANGED' in win_sshlog.stdout"

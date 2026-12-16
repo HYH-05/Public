@@ -10,7 +10,7 @@ run.sh
  │                         Linux: files/health_check.sh  /  Windows: files/health_check.ps1
  ├─ report_status.py     수집 상태 판정 (ok / partial / failed)
  ├─ compare.py           baseline/<호스트>.txt 와 비교 (디스크·포트·계정·관리자 권한·재부팅·로그인 실패·하드웨어 오류·오류 로그 유형·
- │                         재부팅 필요·NIC 오류·자동 실행·감사 정책·계정 변경)
+ │                         재부팅 필요·NIC 오류·자동 실행·감사 정책·계정 변경·설정 변경) + Ansible 서버 접속 대조
  ├─ claude -p            서버별 분석 (도구 비활성화)
  │                         Linux: prompts/server.md  /  Windows: prompts/server_windows.md
  ├─ claude -p            prompts/summary.md 로 종합
@@ -31,7 +31,8 @@ run.sh
 | `collect.yml` | 점검 스크립트 배포·실행·결과 회수. `windows` 그룹 여부로 Linux/Windows 블록을 나눈다 |
 | `files/health_check.sh` | Linux 점검 스크립트 |
 | `files/health_check.ps1` | Windows 점검 스크립트 (**UTF-8 BOM 으로 저장**, 없으면 PowerShell 5.1 에서 한글 파싱 실패) |
-| `setup_tools.yml` | 점검 보조 도구 설치 (처음 한 번, 서버 추가 시). `run.sh` 는 실행하지 않는다 |
+| `setup_tools.yml` | 점검 보조 도구·감사 설정 (처음 한 번, 서버 추가 시). `run.sh` 는 실행하지 않는다 |
+| `callback_plugins/run_log.py` | Ansible 실행 시작·끝을 `logs/ansible_runs.log` 에 기록 (플레이북·ad-hoc 공통) |
 | `compare.py` | 지난 점검 대비 변화 계산 |
 | `report_status.py` | 수집/분석 상태 판정, 등급 집계 |
 | `notify_slack.py` | Slack 메시지·보고서 업로드 |
@@ -69,7 +70,9 @@ run.sh
 | NIC 오류 | sysfs 통계 (수신·송신 오류, CRC, 버림) | `Get-NetAdapterStatistics` | Linux는 부팅 이후, Windows는 어댑터 시작 이후 누적 |
 | 자동 실행 | systemd 활성 서비스·타이머, cron 파일(해시·실행 경로), cron 주기 스크립트 | `autorunsc` (Microsoft 서명 항목 제외, 서명·실행 경로) | cron 명령 인자·Launch String은 비밀값 우려로 수집하지 않는다 |
 | 감사 정책 | auditd 상태, `auditctl -s`·규칙 수 | `auditpol` 로그온·사용자 계정 관리·보안 그룹 관리 (GUID로 조회) | 로그인·계정 변경 기록이 남는 전제 확인 |
+| 설정 변경 | auditd 규칙 `ai_*`(계정 파일, sudoers, sshd_config, cron, systemd 유닛) 변경 기록: 시각·파일·exe·auid | 4697·7045 서비스 설치, 4698·4699·4702 예약 작업, 4663 sshd_config 쓰기 | `setup_tools.yml` 이 규칙·감사 정책을 배포한다 |
 | 계정·그룹 변경 | journal의 useradd·usermod·userdel·groupadd·groupmod·groupdel·gpasswd·passwd·chpasswd·chage | Security 4720·4722~4726·4732·4733·4738 | 기존 로그만 읽는다 |
+| SSH 접속 원본 | journal sshd `Accepted` (시각·계정·접속지·키 지문) | `OpenSSH/Operational` `Accepted` | Ansible 서버 IP·키 접속만 원본, 나머지는 접속지별 건수. AI 입력에서는 빠진다 |
 
 ### SNAPSHOT 키 (compare.py 비교 대상)
 
@@ -87,6 +90,7 @@ run.sh
 | `autorun` | systemd 유닛, cron 파일 해시, cron 주기 스크립트 | autorunsc 항목 (분류, 이름) |
 | `audit` | auditd 상태, 커널 감사 활성, 규칙 수 | 하위 범주별 감사 설정 |
 | `acctchg` | 점검 기간 계정·그룹 변경 기록 건수 | 같음 |
+| `cfgchg` | 점검 기간 설정 변경 감사 기록 건수 | 같음 |
 
 * 기준선에 없던 키는 첫 회차에 비교하지 않고 "이번 점검부터 수집"으로만 표시한다.
 
@@ -104,6 +108,17 @@ run.sh
 * 부하·메모리는 점검 순간의 값만 본다. 점검 시각 외의 일시적 급증은 보고서에 나타나지 않는다. 이력이 필요하면 각 서버에 PerfMon 데이터 수집기를 따로 설정해야 한다.
 * SSH 로그온은 4624에 접속지 IP가 `-`로 남는다.
 
+## Ansible 서버 접속 대조
+
+Ansible 서버의 접속을 IP만으로 예외 처리하지 않고 실행 기록과 대조한다. Ansible 서버가 탈취된 경우의 접속까지 정상으로 보이지 않게 하기 위해서다.
+
+* 대조 대상: Ansible 서버 IP 이거나 Ansible 키 지문인 SSH 접속 (NAT 너머 서버는 접속 IP가 다르게 보여 키로도 고른다)
+* 일치 조건: Ansible 키 + 실행 구간(시작 1분 전 ~ 끝 2분 후) 안
+* 실행 구간 출처: `logs/ansible_runs.log`(이 프로젝트 폴더에서 실행한 플레이북·ad-hoc) + `reports/<시각>/`(정기 점검)
+* 불일치(`Ansible 키 아님`, `Ansible 실행 기록 밖`)는 분석에서 확인 필요로 다룬다
+* 다른 폴더(다른 `ansible.cfg`)에서 실행한 Ansible 은 실행 기록이 남지 않아 불일치로 나온다
+* 설정값(`run.sh` 환경변수): `ANSIBLE_SERVER_IP`(기본 `hostname -I` 첫 주소), `ANSIBLE_KEY_FP`(기본 `~/.ssh/id_*.pub` 지문)
+
 ## 점검 보조 도구 설치 (`setup_tools.yml`)
 
 | 대상 | 설치 | 비고 |
@@ -112,8 +127,12 @@ run.sh
 | RHEL 계열 | `yum-utils` (`needs-restarting`) | 명령이 없을 때만 설치한다 |
 | Windows | smartmontools 7.5 (`/SO x64,smartctl,drivedb,uninst`) | smartd 서비스는 등록하지 않는다. 설치 파일은 SHA-256으로 검증한다 |
 | Windows | `C:\Tools\autorunsc64.exe` | 배포 후 Microsoft 서명을 확인한다 |
+| Linux | auditd (없을 때만, RHEL 10 계열은 `audit-rules` 포함) + `/etc/audit/rules.d/ai-check.rules` | 쓰기·속성 변경 감시만. 있는 경로만 규칙에 넣고 `augenrules --load` 로 반영 |
+| Windows | 감사 정책 보안 시스템 확장·기타 개체 액세스·파일 시스템(성공), `sshd_config` SACL, OpenSSH 이벤트 로그 20MB | 하위 범주는 GUID 로 설정 (OS 언어 무관) |
 
-* 모두 상시 실행되는 서비스나 새 로그를 만들지 않는다.
+* 점검 도구는 상시 실행되는 서비스나 새 로그를 만들지 않는다.
+* 감사 설정은 감시 대상이 바뀔 때만 기록한다. 평소 로그 증가는 거의 없다.
+* 저장소가 응답하지 않는 서버는 패키지 설치를 5분 뒤 건너뛰고 나머지 설정을 계속한다.
 * 설치 파일은 Ansible 서버의 `files/setup/` 에 내려받는다. 저장소에는 올리지 않는다.
 * 도구가 없는 서버도 점검은 계속 돈다. 해당 항목만 확인 불가로 남는다.
 

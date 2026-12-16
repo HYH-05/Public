@@ -3,9 +3,10 @@
 # @ 사용법: compare.py <이번 원본: reports/<시각>/raw/<호스트>.txt> <지난 원본: baseline/<호스트>.txt>
 # * 지난 회차는 원본 데이터만 쓴다. 지난 AI 분석 결과는 읽지 않는다.
 # * 경과 일수는 두 파일의 수정 시각으로 계산한다. (run.sh가 baseline을 cp -p로 저장)
+import os
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 LOG_SHOW = 10  # @ 오류 로그 유형 변화를 항목별로 최대 몇 개까지 보여줄지
@@ -69,9 +70,102 @@ def one(snap, key):
     return min(vals) if vals else None
 
 
+# ! --- Ansible 서버 접속 대조 ---
+# @ 원본의 SSH_ACCEPTED 블록에서 Ansible 서버 IP로 들어온 접속을 골라, Ansible 실행 시간대·키와 맞는지 나눈다.
+# @ run.sh 가 환경변수로 넘긴다: ANSIBLE_SERVER_IP, ANSIBLE_KEY_FP(공백 구분), ANSIBLE_RUNS(실행 기록), REPORTS_DIR
+RUN_BEFORE, RUN_AFTER = timedelta(minutes=1), timedelta(minutes=2)  # @ 실행 구간 앞뒤 여유
+RUN_GAP = timedelta(minutes=30)  # @ 끝 기록 없이 끊긴 실행은 시작부터 이만큼을 실행 구간으로 본다
+
+
+def ansible_runs():
+    """Ansible 실행 구간 [(시작, 끝)]. 실행 기록(run_log 콜백) + 정기 점검 기록(reports/<시각>)."""
+    runs = []
+    log = os.environ.get("ANSIBLE_RUNS")
+    if log:
+        open_runs = {}
+        for path in (Path(log + ".1"), Path(log)):
+            for line in (read(path) or "").splitlines():
+                f = line.split()
+                if len(f) != 3:
+                    continue
+                try:
+                    t = datetime.strptime(f[0], "%Y-%m-%dT%H:%M:%S%z")
+                except ValueError:
+                    continue
+                if f[2] == "start":
+                    if f[1] in open_runs:  # @ 끝 기록 없이 끊긴 실행
+                        runs.append((open_runs[f[1]], open_runs[f[1]] + RUN_GAP))
+                    open_runs[f[1]] = t
+                elif f[2] == "end" and f[1] in open_runs:
+                    runs.append((open_runs.pop(f[1]), t))
+        runs += [(s, s + RUN_GAP) for s in open_runs.values()]
+    reports = os.environ.get("REPORTS_DIR")
+    if reports and Path(reports).is_dir():
+        for d in Path(reports).glob("20*"):
+            try:
+                start = datetime.strptime(d.name, "%Y%m%d_%H%M%S").astimezone()
+            except ValueError:
+                continue
+            end_file = d / "ansible.log"
+            end = datetime.fromtimestamp(end_file.stat().st_mtime).astimezone() if end_file.exists() else start
+            runs.append((start, end))
+    return [(s - RUN_BEFORE, e + RUN_AFTER) for s, e in runs]
+
+
+def ansible_section(text):
+    ip = os.environ.get("ANSIBLE_SERVER_IP", "")
+    keys = set(os.environ.get("ANSIBLE_KEY_FP", "").split())
+    print("## Ansible 서버 접속 대조 (스크립트 계산)")
+    if not ip:
+        print("- Ansible 서버 IP 미설정: 대조 안 함")
+        return
+    if not text or "### SSH_ACCEPTED ###" not in text:
+        print("- SSH 접속 원본 없음: 대조 불가")
+        return
+    block = text.split("### SSH_ACCEPTED ###", 1)[1].split("### END SSH_ACCEPTED ###", 1)[0]
+    runs = ansible_runs()
+    ok, bad, others, key_src = 0, [], {}, {}
+    for line in block.splitlines():
+        f = line.split()
+        if len(f) == 3 and f[0] == "count":  # @ 점검 스크립트가 줄여 보낸 그 밖의 접속지
+            others[f[1]] = others.get(f[1], 0) + int(f[2])
+            continue
+        if len(f) < 5:
+            continue
+        try:
+            t = datetime.strptime(f[0], "%Y-%m-%dT%H:%M:%S%z")
+        except ValueError:
+            continue
+        user, src, method, fp = f[1], f[2], f[3], f[4]
+        # @ Ansible 서버 IP 이거나 Ansible 키면 대조 대상이다. (NAT 너머 서버는 Ansible 접속 IP가 다르게 보인다)
+        if src != ip and fp not in keys:
+            others[src] = others.get(src, 0) + 1
+            continue
+        if fp in keys:
+            key_src[src] = key_src.get(src, 0) + 1
+        in_run = any(s <= t <= e for s, e in runs)
+        if fp in keys and in_run:
+            ok += 1
+        else:
+            why = "Ansible 키 아님" if fp not in keys else "Ansible 실행 기록 밖"
+            bad.append(f"{t:%Y-%m-%d %H:%M:%S} {user} {src} {method} {fp} ({why})")
+    print(f"- 기준: Ansible 서버 {ip}, 키 {len(keys)}개, 실행 기록 {len(runs)}건 (Ansible 실행 기록 + 정기 점검 기록)")
+    print(f"- Ansible 서버 IP·키 접속 {ok + len(bad)}건: 실행 시간대·키 일치 {ok}건 / 불일치 {len(bad)}건")
+    if key_src:
+        print("- Ansible 키 접속지: " + ", ".join(f"{k} {v}건" for k, v in sorted(key_src.items(), key=lambda x: -x[1])))
+    for b in bad[-20:]:
+        print(f"  - {b}")
+    if len(bad) > 20:
+        print(f"  - 그 외 {len(bad) - 20}건")
+    if others:
+        print("- 그 밖의 접속지별 성공 건수: " + ", ".join(f"{k} {v}건" for k, v in sorted(others.items(), key=lambda x: -x[1])[:10]))
+    print()
+
+
 cur_path, base_path = Path(sys.argv[1]), Path(sys.argv[2])
 cur_text, base_text = read(cur_path), read(base_path)
 cur, base = snapshot(cur_text), snapshot(base_text)
+ansible_section(cur_text)
 
 print("## 지난 점검 대비 변화 (스크립트 계산)")
 if cur is None:
@@ -104,7 +198,7 @@ for m in sorted(cd.keys() | bd.keys()):
 
 # @ 지난 기준선에 키 자체가 없으면(수집 항목 추가 직후) 전부 '추가'로 나오지 않게 비교를 건너뛴다.
 first_run = set()
-for key in ("reboot", "nicerr", "autorun", "audit", "acctchg"):
+for key in ("reboot", "nicerr", "autorun", "audit", "acctchg", "cfgchg"):
     if key in cur and key not in base:
         changes.append(f"- {key}: 이번 점검부터 수집 (비교 기준 없음)")
         cur.pop(key)
@@ -131,7 +225,8 @@ if ch is not None and bh is not None and ch != bh:
     changes.append(f"- 하드웨어 오류 건수(Linux 커널 / Windows WHEA·RAID, 각 점검 기간 기준): {bh} → {ch}")
 
 for key, label in (("reboot", "재부팅 필요"), ("nicerr", "NIC 송수신 오류 누적(부팅·어댑터 시작 이후)"),
-                   ("acctchg", "계정·그룹 변경 기록 건수(각 점검 기간 기준)")):
+                   ("acctchg", "계정·그룹 변경 기록 건수(각 점검 기간 기준)"),
+                   ("cfgchg", "설정 변경 감사 기록 건수(각 점검 기간 기준)")):
     c, b = one(cur, key), one(base, key)
     if c is not None and b is not None and c != b:
         changes.append(f"- {label}: {b} → {c}")

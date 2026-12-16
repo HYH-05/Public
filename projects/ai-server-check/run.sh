@@ -18,7 +18,13 @@ for arg in "$@"; do
     case "$arg" in --list-*|--syntax-check|--check|-C|--step|--start-at-task|--tags|-t|--skip-tags|-e|--extra-vars|--extra-vars=*|-e*) echo "지원하지 않는 실행 옵션: $arg"; exit 1;; esac
 done
 export BASE=$PWD BASELINE=$PWD/baseline PROMPTS=$PWD/prompts
-mkdir -p "$BASELINE" reports || exit 1
+mkdir -p "$BASELINE" reports logs || exit 1
+# @ Ansible 서버 접속 대조(compare.py)용: 이 서버 IP, Ansible 키 지문, 실행 기록(callback_plugins/run_log.py), 정기 점검 기록
+export ANSIBLE_SERVER_IP=${ANSIBLE_SERVER_IP:-$(hostname -I 2>/dev/null | awk '{print $1}')}
+export ANSIBLE_KEY_FP=${ANSIBLE_KEY_FP:-$(for k in "$HOME"/.ssh/id_*.pub; do [[ -f $k ]] && ssh-keygen -lf "$k" | awk '{print $2}'; done | tr '\n' ' ')}
+export ANSIBLE_RUNS=$PWD/logs/ansible_runs.log REPORTS_DIR=$PWD/reports
+# * 실행 기록은 1MB(약 1만 회)를 넘으면 한 단계 넘긴다. (.1 까지 대조에 쓴다)
+if [[ -f $ANSIBLE_RUNS ]] && (( $(stat -c %s "$ANSIBLE_RUNS") > 1048576 )); then mv -f "$ANSIBLE_RUNS" "$ANSIBLE_RUNS.1"; fi
 SLACK_ENV=${SLACK_ENV:-/root/.config/ai_check/slack.env}
 TS=$(date +%Y%m%d_%H%M%S)
 export OUT=$PWD/reports/$TS
@@ -47,7 +53,8 @@ analyze_host() {
     prompt_file=server.md
     grep -q '^점검 대상 OS: Windows$' "$raw" && prompt_file=server_windows.md
     prompt=$(cat "$PROMPTS/$prompt_file"); prompt=${prompt//\{\{HOST\}\}/$host}
-    if cat "$OUT/diff/$host.md" <(echo) "$raw" | agent "$prompt" > "$OUT/analysis/$host.md.tmp" 2> "$OUT/errors/$host.agent.log" \
+    # * SSH_ACCEPTED 블록은 compare.py 대조용이라 AI 입력에서 뺀다.
+    if cat "$OUT/diff/$host.md" <(echo) <(sed '/^### SSH_ACCEPTED ###$/,/^### END SSH_ACCEPTED ###$/d' "$raw") | agent "$prompt" > "$OUT/analysis/$host.md.tmp" 2> "$OUT/errors/$host.agent.log" \
         && python3 "$BASE/report_status.py" validate "$OUT/analysis/$host.md.tmp"; then
         mv "$OUT/analysis/$host.md.tmp" "$OUT/analysis/$host.md" || return 1
         echo "[완료] $host"

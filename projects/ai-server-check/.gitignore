@@ -6,3 +6,4 @@ backup/
 .run.lock
 *.env
 files/setup/
+logs/

@@ -12,7 +12,9 @@
 # !       compare.py / report_status.py 가 그대로 읽는다.
 # !     - 카운터 이름은 OS 언어에 따라 바뀌므로 Get-Counter 대신 CIM 클래스를 쓴다.
 #>
-param([int]$CheckDays = 7)
+# @ 두 번째·세 번째 인자: Ansible 서버 IP, Ansible 키 지문(공백 구분) (run.sh 가 넘긴다).
+# @ SSH 접속 원본에서 이 IP 또는 이 키의 접속만 그대로 남기고 나머지는 접속지별 건수로 줄인다. (NAT 너머 서버는 IP가 다르게 보인다)
+param([int]$CheckDays = 7, [string]$AnsibleIp = '', [string]$AnsibleKeys = '')
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -542,6 +544,9 @@ try {
         '{0CCE9215-69AE-11D9-BED3-505054503030}' = '로그온'
         '{0CCE9235-69AE-11D9-BED3-505054503030}' = '사용자 계정 관리'
         '{0CCE9237-69AE-11D9-BED3-505054503030}' = '보안 그룹 관리'
+        '{0CCE9211-69AE-11D9-BED3-505054503030}' = '보안 시스템 확장'
+        '{0CCE9227-69AE-11D9-BED3-505054503030}' = '기타 개체 액세스'
+        '{0CCE921D-69AE-11D9-BED3-505054503030}' = '파일 시스템'
     }
     $ap = Invoke-Native { auditpol /get /category:* /r } | Where-Object { $_ -match '\{[0-9A-Fa-f-]{36}\}' } |
         ConvertFrom-Csv -Header Machine, Target, Sub, Guid, Inclusion, Exclusion
@@ -553,6 +558,28 @@ try {
         $auditSnap += "audit $($want[$g]) $v"
     }
 } catch { Query-Failed "감사 정책 조회 실패: $_" }
+''
+
+# @ 설정 변경 감사 기록: 리눅스판 auditd 규칙(ai_*)에 대응한다. 서비스 설치, 예약 작업 변경, sshd_config 쓰기(setup_tools.yml 이 SACL 설정).
+# * 7045 는 감사 정책과 무관하게 System 로그에 남는다.
+$cfgLabel = @{ 4697 = '서비스 설치'; 7045 = '서비스 설치'; 4698 = '예약 작업 등록'; 4699 = '예약 작업 삭제'; 4702 = '예약 작업 변경'; 4663 = 'sshd_config 쓰기' }
+"최근 ${CheckDays}일 설정 변경 감사 기록 (서비스 설치 4697·7045, 예약 작업 4698·4699·4702, sshd_config 4663):"
+$cfgChg = $null
+try {
+    $ev = @(Get-Events @{ LogName = 'Security'; Id = 4697, 4698, 4699, 4702, 4663; StartTime = $Since } 5000) +
+          @(Get-Events @{ LogName = 'System'; Id = 7045; StartTime = $Since } 500)
+    $rows = foreach ($e in $ev) {
+        $d = @{}; ([xml]$e.ToXml()).Event.EventData.Data | ForEach-Object { $d[$_.Name] = "$($_.'#text')" }
+        if ($e.Id -eq 4663 -and $d['ObjectName'] -notmatch 'sshd_config') { continue }
+        $target = @($d['ServiceName'], $d['TaskName'], $d['ObjectName']) | Where-Object { $_ } | Select-Object -First 1
+        $who = if ($d['SubjectUserName']) { "$($d['SubjectDomainName'])\$($d['SubjectUserName'])" } else { '-' }
+        [pscustomobject]@{ T = $e.TimeCreated; Line = '  {0} {1} {2} 실행 {3}' -f $e.TimeCreated.ToString($Fmt), $cfgLabel[$e.Id], $target, $who }
+    }
+    $rows = @($rows | Sort-Object T)
+    $cfgChg = $rows.Count
+    "  ${cfgChg}건"
+    $rows | Select-Object -Last 30 | ForEach-Object Line
+} catch { Query-Failed "설정 변경 기록 조회 실패: $_" }
 ''
 
 # @ 계정·그룹 변경: Security 로그의 계정 관리 이벤트. 리눅스판의 useradd·passwd 등 명령 기록에 대응한다.
@@ -574,7 +601,7 @@ try {
 
 # ! --- 7. 비교용 SNAPSHOT ---
 # @ compare.py가 지난 점검과 비교하는 값. 한 줄에 "키 값" 형식
-# @ 키: disk port user sudo boot sshfail hwerr(점검 기간 WHEA+RAID 경고) reboot nicerr autorun audit acctchg
+# @ 키: disk port user sudo boot sshfail hwerr(점검 기간 WHEA+RAID 경고) reboot nicerr autorun audit acctchg cfgchg
 '### SNAPSHOT ###'
 if ($disks) { $disks | Where-Object Size | ForEach-Object { "disk $($_.DeviceID) $([math]::Round(100 * ($_.Size - $_.FreeSpace) / $_.Size))" } }
 else { Query-Failed '디스크 스냅샷 조회 실패'; 'SNAPSHOT_FIELD_FAILED disk' }
@@ -593,7 +620,27 @@ if ($null -ne $nicErr) { "nicerr $nicErr" } else { 'SNAPSHOT_FIELD_FAILED nicerr
 if ($null -ne $autorunSnap) { $autorunSnap } else { 'SNAPSHOT_FIELD_FAILED autorun' }
 if ($null -ne $auditSnap) { $auditSnap } else { 'SNAPSHOT_FIELD_FAILED audit' }
 if ($null -ne $acctChg) { "acctchg $acctChg" } else { 'SNAPSHOT_FIELD_FAILED acctchg' }
+if ($null -ne $cfgChg) { "cfgchg $cfgChg" } else { 'SNAPSHOT_FIELD_FAILED cfgchg' }
 '### END SNAPSHOT ###'
+''
+
+# ! --- 8. SSH 접속 성공 원본 ---
+# @ compare.py 가 Ansible 서버 접속을 Ansible 실행 시각·키와 대조하는 데 쓴다. 분석(AI) 입력에서는 빠진다.
+# @ 한 줄: 시각 계정 접속지 인증방식 키지문(없으면 -). 그 밖의 접속지는 "count 접속지 건수". 4624 는 SSH 접속지가 '-'로 남아 OpenSSH 로그를 쓴다.
+'### SSH_ACCEPTED ###'
+try {
+    $others = @{}
+    Get-Events @{ LogName = 'OpenSSH/Operational'; StartTime = $Since } 20000 | Sort-Object TimeCreated | ForEach-Object {
+        if ($_.Message -match 'Accepted (\S+) for (\S+) from (\S+) port \d+') {
+            $method = $Matches[1]; $user = $Matches[2]; $ip = $Matches[3]
+            $fp = if ($_.Message -match '(SHA256:\S+)') { $Matches[1] } else { '-' }
+            if ($AnsibleIp -and $ip -ne $AnsibleIp -and -not ($fp -ne '-' -and (-split $AnsibleKeys) -contains $fp)) { $others[$ip] = 1 + $others[$ip]; return }
+            "$($_.TimeCreated.ToString('yyyy-MM-ddTHH:mm:sszzz')) $user $ip $method $fp"
+        }
+    } | Select-Object -Last 3000
+    $others.Keys | ForEach-Object { "count $_ $($others[$_])" }
+} catch { }
+'### END SSH_ACCEPTED ###'
 ''
 '================================================='
 '보고서 생성이 완료되었습니다.'

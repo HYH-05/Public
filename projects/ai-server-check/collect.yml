@@ -26,6 +26,8 @@
               - bash
               - "{{ check_file.path }}"
               - "{{ check_days | default(7) | string }}"
+              - "{{ lookup('env', 'ANSIBLE_SERVER_IP') }}"
+              - "{{ lookup('env', 'ANSIBLE_KEY_FP') }}"
           async: "{{ (collect_timeout | default(600) | int) + 20 }}"
           poll: 5
           register: hc_linux
@@ -54,7 +56,7 @@
             src: files/health_check.ps1
             dest: "{{ win_check_file.path }}"
         - name: 점검 실행
-          ansible.windows.win_shell: "& '{{ win_check_file.path }}' {{ check_days | default(7) | int }}; exit $LASTEXITCODE"
+          ansible.windows.win_shell: "& '{{ win_check_file.path }}' {{ check_days | default(7) | int }} '{{ lookup('env', 'ANSIBLE_SERVER_IP') }}' '{{ lookup('env', 'ANSIBLE_KEY_FP') }}'; exit $LASTEXITCODE"
           async: "{{ collect_timeout | default(600) | int }}"
           poll: 5
           register: hc_windows
